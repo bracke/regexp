@@ -1,3 +1,6 @@
+with Regexp_Unicode_Case;
+with Regexp_Unicode_Properties;
+
 package body Regexp is
    pragma SPARK_Mode (On);
 
@@ -44,7 +47,8 @@ package body Regexp is
      (Text   : String;
       Pos    : Positive;
       Point  : out Code_Point;
-      Length : out Positive)
+      Length : out Positive;
+      Valid  : out Boolean)
      with Pre  => Pos in Text'Range,
           Post => Length in 1 .. 4 and then Length - 1 <= Text'Last - Pos
    is
@@ -52,17 +56,19 @@ package body Regexp is
       Need : Natural;
       CP   : Natural;
    begin
-      if Lead < 16#C0# then                       --  ASCII or a stray continuation
+      Valid := False;
+      if Lead < 16#80# then
          Point := Code_Point (Lead);
          Length := 1;
+         Valid := True;
          return;
-      elsif Lead < 16#E0# then
+      elsif Lead in 16#C2# .. 16#DF# then
          Need := 2;
          CP := Lead mod 16#20#;
-      elsif Lead < 16#F0# then
+      elsif Lead in 16#E0# .. 16#EF# then
          Need := 3;
          CP := Lead mod 16#10#;
-      elsif Lead < 16#F8# then
+      elsif Lead in 16#F0# .. 16#F4# then
          Need := 4;
          CP := Lead mod 16#08#;
       else
@@ -89,12 +95,27 @@ package body Regexp is
          end;
       end loop;
 
-      if CP > Max_Code_Point then                  --  overlong / out of range
+      declare
+         Second : constant Natural := Character'Pos (Text (Pos + 1));
+      begin
+         if (Lead = 16#E0# and then Second < 16#A0#)
+           or else (Lead = 16#ED# and then Second >= 16#A0#)
+           or else (Lead = 16#F0# and then Second < 16#90#)
+           or else (Lead = 16#F4# and then Second >= 16#90#)
+         then
+            Point := Code_Point (Lead);
+            Length := 1;
+            return;
+         end if;
+      end;
+
+      if CP > Max_Code_Point or else CP in 16#D800# .. 16#DFFF# then
          Point := Code_Point (Lead);
          Length := 1;
       else
          Point := Code_Point (CP);
          Length := Need;
+         Valid := True;
       end if;
    end Decode_Utf8;
 
@@ -116,14 +137,82 @@ package body Regexp is
    function Is_Word (Ch : Character) return Boolean is
      (Ch in 'A' .. 'Z' or else Ch in 'a' .. 'z' or else Ch in '0' .. '9' or else Ch = '_');
 
-   function Is_Word (Ch : Character; Mode : Character_Mode_Type) return Boolean is
+   function Is_Word_At
+     (Text : String; Position : Natural; Mode : Character_Mode_Type) return Boolean
+   is
+      Point  : Code_Point;
+      Length : Positive;
+      Valid  : Boolean;
    begin
-      if Is_Word (Ch) then
-         return True;
+      if Position < Nat (Text'First) or else Position > Nat (Text'Last) then
+         return False;
+      elsif Mode = ASCII_Mode then
+         return Is_Word (Text (Positive (Position)));
       end if;
+      Decode_Utf8 (Text, Positive (Position), Point, Length, Valid);
+      return Valid
+        and then Regexp_Unicode_Properties.Is_Word
+          (Regexp_Unicode_Properties.Code_Point (Point));
+   end Is_Word_At;
 
-      return Mode = UTF_8_Mode and then Character'Pos (Ch) >= 16#80#;
-   end Is_Word;
+   function Is_Word_Before
+     (Text : String; Position : Natural; Mode : Character_Mode_Type) return Boolean
+   is
+      Start  : Natural;
+      Point  : Code_Point;
+      Length : Positive;
+      Valid  : Boolean;
+   begin
+      if Position <= Nat (Text'First) or else Position - 1 > Nat (Text'Last) then
+         return False;
+      elsif Mode = ASCII_Mode then
+         return Is_Word (Text (Positive (Position - 1)));
+      end if;
+      Start := Position - 1;
+      while Start > Nat (Text'First)
+        and then Character'Pos (Text (Positive (Start))) in 16#80# .. 16#BF#
+        and then Position - Start < 4
+      loop
+         Start := Start - 1;
+      end loop;
+      Decode_Utf8 (Text, Positive (Start), Point, Length, Valid);
+      return Valid
+        and then Start + Length = Position
+        and then Regexp_Unicode_Properties.Is_Word
+          (Regexp_Unicode_Properties.Code_Point (Point));
+   end Is_Word_Before;
+
+   function Invalid_UTF8_At (Text : String; Position : Natural) return Boolean is
+      Point  : Code_Point;
+      Length : Positive;
+      Valid  : Boolean;
+   begin
+      if Position < Nat (Text'First) or else Position > Nat (Text'Last) then
+         return False;
+      end if;
+      Decode_Utf8 (Text, Positive (Position), Point, Length, Valid);
+      return not Valid;
+   end Invalid_UTF8_At;
+
+   function Invalid_UTF8_Before (Text : String; Position : Natural) return Boolean is
+      Start  : Natural;
+      Point  : Code_Point;
+      Length : Positive;
+      Valid  : Boolean;
+   begin
+      if Position <= Nat (Text'First) or else Position - 1 > Nat (Text'Last) then
+         return False;
+      end if;
+      Start := Position - 1;
+      while Start > Nat (Text'First)
+        and then Character'Pos (Text (Positive (Start))) in 16#80# .. 16#BF#
+        and then Position - Start < 4
+      loop
+         Start := Start - 1;
+      end loop;
+      Decode_Utf8 (Text, Positive (Start), Point, Length, Valid);
+      return not Valid or else Start + Length /= Position;
+   end Invalid_UTF8_Before;
 
    function Is_Capture_Name_Start (Ch : Character) return Boolean is
      (Ch in 'A' .. 'Z' or else Ch in 'a' .. 'z' or else Ch = '_');
@@ -134,23 +223,21 @@ package body Regexp is
    function Word_Boundary_Passes
      (Text     : String;
       Position : Natural;
-      Options  : Match_Options)
+      Mode     : Character_Mode_Type)
       return Boolean
    is
       Left_Word  : Boolean := False;
       Right_Word : Boolean := False;
    begin
-      if Position > Nat (Text'First)
-        and then Position - 1 <= Nat (Text'Last)
+      if Mode = UTF_8_Mode
+        and then
+          (Invalid_UTF8_Before (Text, Position)
+           or else Invalid_UTF8_At (Text, Position))
       then
-         Left_Word := Is_Word (Text (Positive (Position - 1)), Options.Character_Mode);
+         return False;
       end if;
-
-      if Position >= Nat (Text'First)
-        and then Position <= Nat (Text'Last)
-      then
-         Right_Word := Is_Word (Text (Positive (Position)), Options.Character_Mode);
-      end if;
+      Left_Word := Is_Word_Before (Text, Position, Mode);
+      Right_Word := Is_Word_At (Text, Position, Mode);
 
       return Left_Word /= Right_Word;
    end Word_Boundary_Passes;
@@ -188,6 +275,59 @@ package body Regexp is
       return Fold (Left) = Fold (Right);
    end Equal_Chars;
 
+   function Equal_Code_Points
+     (Left, Right : Code_Point;
+      Case_Sensitive : Boolean)
+      return Boolean
+   is
+      Values : Regexp_Unicode_Case.Equivalent_Array;
+      Count  : Natural;
+   begin
+      if Left = Right then
+         return True;
+      elsif Case_Sensitive then
+         return False;
+      end if;
+
+      Regexp_Unicode_Case.Equivalents
+        (Regexp_Unicode_Case.Code_Point (Left), Values, Count);
+      for Index in 1 .. Count loop
+         if Code_Point (Values (Index)) = Right then
+            return True;
+         end if;
+      end loop;
+      return False;
+   end Equal_Code_Points;
+
+   function Contains_Uppercase
+     (Text : String;
+      Mode : Character_Mode_Type := UTF_8_Mode)
+      return Boolean
+   is
+      Position : Natural := Nat (Text'First);
+      Point    : Code_Point;
+      Length   : Positive;
+      Valid    : Boolean;
+   begin
+      while Position <= Nat (Text'Last) loop
+         if Mode = ASCII_Mode then
+            if Text (Positive (Position)) in 'A' .. 'Z' then
+               return True;
+            end if;
+            Position := Position + 1;
+         else
+            Decode_Utf8 (Text, Positive (Position), Point, Length, Valid);
+            if Valid and then Regexp_Unicode_Case.Is_Uppercase
+              (Regexp_Unicode_Case.Code_Point (Point))
+            then
+               return True;
+            end if;
+            Position := Position + Length;
+         end if;
+      end loop;
+      return False;
+   end Contains_Uppercase;
+
    function Option_Value (Mode : Option_Mode; Default : Boolean) return Boolean is
    begin
       case Mode is
@@ -209,122 +349,137 @@ package body Regexp is
    function Effective_Multiline_Anchors (Node : State; Options : Match_Options) return Boolean is
      (Option_Value (Node.Modes.Multiline_Anchors, Options.Multiline_Anchors));
 
-   procedure Add_Digit (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Append_Class_Token (Class : in out Character_Class; Token : Class_Token) is
    begin
-      for Pos in Character'Pos ('0') .. Character'Pos ('9') loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
+      if Class.Count = Max_Class_Tokens then
+         Class.Overflowed := True;
+         return;
+      end if;
+      Class.Count := Class.Count + 1;
+      Class.Tokens (Class.Count) := Token;
+   end Append_Class_Token;
+
+   procedure Add_Operand (Class : in out Character_Class; Token : Class_Token) is
+      Had_Value : constant Boolean := Class.Count > 0;
+   begin
+      Append_Class_Token (Class, Token);
+      if Had_Value then
+         Append_Class_Token (Class, (Kind => Class_Union, others => <>));
+      end if;
+   end Add_Operand;
+
+   procedure Add_Code_Range (Class : in out Character_Class; Lo, Hi : Code_Point) is
+   begin
+      if Hi >= Lo then
+         Add_Operand (Class, (Kind => Class_Range, Lo => Lo, Hi => Hi, Property => 0));
+      end if;
+   end Add_Code_Range;
+
+   procedure Add_Property
+     (Class : in out Character_Class;
+      Value : Regexp_Unicode_Properties.Property_Id)
+   is
+   begin
+      Add_Operand
+        (Class,
+         (Kind     => Class_Property,
+          Property => Natural (Value),
+          others   => <>));
+   end Add_Property;
+
+   procedure Add_Digit (Class : in out Character_Class; Mode : Character_Mode_Type := ASCII_Mode) is
+   begin
+      if Mode = UTF_8_Mode then
+         Add_Property (Class, Regexp_Unicode_Properties.Digit_Property);
+      else
+         Add_Code_Range (Class, Character'Pos ('0'), Character'Pos ('9'));
+      end if;
    end Add_Digit;
 
-   procedure Add_Word (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Word (Class : in out Character_Class; Mode : Character_Mode_Type := ASCII_Mode) is
    begin
-      for Pos in Character'Pos ('A') .. Character'Pos ('Z') loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
-      for Pos in Character'Pos ('a') .. Character'Pos ('z') loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
-      for Pos in Character'Pos ('0') .. Character'Pos ('9') loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
-      Class.Members ('_') := Value;
+      if Mode = UTF_8_Mode then
+         Add_Property (Class, Regexp_Unicode_Properties.Word_Property);
+      else
+         Add_Code_Range (Class, Character'Pos ('A'), Character'Pos ('Z'));
+         Add_Code_Range (Class, Character'Pos ('a'), Character'Pos ('z'));
+         Add_Code_Range (Class, Character'Pos ('0'), Character'Pos ('9'));
+         Add_Code_Range (Class, Character'Pos ('_'), Character'Pos ('_'));
+      end if;
    end Add_Word;
 
-   procedure Add_Whitespace (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Whitespace (Class : in out Character_Class; Mode : Character_Mode_Type := ASCII_Mode) is
    begin
-      Class.Members (' ') := Value;
-      Class.Members (Character'Val (9)) := Value;
-      Class.Members (Character'Val (10)) := Value;
-      Class.Members (Character'Val (11)) := Value;
-      Class.Members (Character'Val (12)) := Value;
-      Class.Members (Character'Val (13)) := Value;
+      if Mode = UTF_8_Mode then
+         Add_Property (Class, Regexp_Unicode_Properties.Space_Property);
+      else
+         Add_Code_Range (Class, 9, 13);
+         Add_Code_Range (Class, Character'Pos (' '), Character'Pos (' '));
+      end if;
    end Add_Whitespace;
 
-   procedure Add_Horizontal_Whitespace (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Horizontal_Whitespace (Class : in out Character_Class) is
    begin
-      Class.Members (' ') := Value;
-      Class.Members (Character'Val (9)) := Value;
+      Add_Code_Range (Class, 9, 9);
+      Add_Code_Range (Class, Character'Pos (' '), Character'Pos (' '));
    end Add_Horizontal_Whitespace;
 
-   procedure Add_Vertical_Whitespace (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Vertical_Whitespace (Class : in out Character_Class) is
    begin
-      Class.Members (Character'Val (10)) := Value;
-      Class.Members (Character'Val (11)) := Value;
-      Class.Members (Character'Val (12)) := Value;
-      Class.Members (Character'Val (13)) := Value;
+      Add_Code_Range (Class, 10, 13);
    end Add_Vertical_Whitespace;
 
-   procedure Add_Lower (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Lower (Class : in out Character_Class) is
    begin
-      for Pos in Character'Pos ('a') .. Character'Pos ('z') loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
+      Add_Code_Range (Class, Character'Pos ('a'), Character'Pos ('z'));
    end Add_Lower;
 
-   procedure Add_Upper (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Upper (Class : in out Character_Class) is
    begin
-      for Pos in Character'Pos ('A') .. Character'Pos ('Z') loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
+      Add_Code_Range (Class, Character'Pos ('A'), Character'Pos ('Z'));
    end Add_Upper;
 
-   procedure Add_Alpha (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Alpha (Class : in out Character_Class) is
    begin
-      Add_Lower (Class, Value);
-      Add_Upper (Class, Value);
+      Add_Lower (Class);
+      Add_Upper (Class);
    end Add_Alpha;
 
-   procedure Add_Xdigit (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Xdigit (Class : in out Character_Class) is
    begin
-      Add_Digit (Class, Value);
-      for Pos in Character'Pos ('A') .. Character'Pos ('F') loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
-      for Pos in Character'Pos ('a') .. Character'Pos ('f') loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
+      Add_Code_Range (Class, Character'Pos ('0'), Character'Pos ('9'));
+      Add_Code_Range (Class, Character'Pos ('A'), Character'Pos ('F'));
+      Add_Code_Range (Class, Character'Pos ('a'), Character'Pos ('f'));
    end Add_Xdigit;
 
-   procedure Add_Blank (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Blank (Class : in out Character_Class) is
    begin
-      Class.Members (' ') := Value;
-      Class.Members (Character'Val (9)) := Value;
+      Add_Code_Range (Class, 9, 9);
+      Add_Code_Range (Class, Character'Pos (' '), Character'Pos (' '));
    end Add_Blank;
 
-   procedure Add_Cntrl (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Cntrl (Class : in out Character_Class) is
    begin
-      for Pos in 0 .. 31 loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
-      Class.Members (Character'Val (127)) := Value;
+      Add_Code_Range (Class, 0, 31);
+      Add_Code_Range (Class, 127, 127);
    end Add_Cntrl;
 
-   procedure Add_Graph (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Graph (Class : in out Character_Class) is
    begin
-      for Pos in 33 .. 126 loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
+      Add_Code_Range (Class, 33, 126);
    end Add_Graph;
 
-   procedure Add_Print (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Print (Class : in out Character_Class) is
    begin
-      for Pos in 32 .. 126 loop
-         Class.Members (Character'Val (Pos)) := Value;
-      end loop;
+      Add_Code_Range (Class, 32, 126);
    end Add_Print;
 
-   procedure Add_Punct (Class : in out Character_Class; Value : Boolean := True) is
+   procedure Add_Punct (Class : in out Character_Class) is
    begin
-      Add_Graph (Class, Value);
-      for Pos in Character'Pos ('A') .. Character'Pos ('Z') loop
-         Class.Members (Character'Val (Pos)) := not Value;
-      end loop;
-      for Pos in Character'Pos ('a') .. Character'Pos ('z') loop
-         Class.Members (Character'Val (Pos)) := not Value;
-      end loop;
-      for Pos in Character'Pos ('0') .. Character'Pos ('9') loop
-         Class.Members (Character'Val (Pos)) := not Value;
-      end loop;
+      Add_Code_Range (Class, 33, 47);
+      Add_Code_Range (Class, 58, 64);
+      Add_Code_Range (Class, 91, 96);
+      Add_Code_Range (Class, 123, 126);
    end Add_Punct;
 
    function Equals_No_Case (Left : Character; Right : Character) return Boolean is
@@ -356,112 +511,15 @@ package body Regexp is
       Class : out Character_Class;
       Good  : out Boolean)
    is
-      Normalized : String := Name;
+      Property : Regexp_Unicode_Properties.Property_Id;
+      Negated  : Boolean;
    begin
       Class := (others => <>);
-
-      if Name'Length = 0 then
-         Good := False;
-         return;
+      Good := Regexp_Unicode_Properties.Resolve (Name, Property, Negated);
+      if Good then
+         Add_Property (Class, Property);
+         Class.Negated := Negated;
       end if;
-
-      if Name'Length >= 2
-        and then Equals_No_Case (Name (Name'First), 'I')
-        and then Equals_No_Case (Name (Name'First + 1), 'S')
-      then
-         Normalized := Name (Name'First + 2 .. Name'Last);
-      else
-         Normalized := Name;
-      end if;
-
-      for I in Normalized'Range loop
-         Normalized (I) := Fold (Normalized (I));
-      end loop;
-
-      Class := (others => <>);
-
-      if Equals_No_Case (Normalized, "any") then
-         for Ch in Character loop
-            Class.Members (Ch) := True;
-         end loop;
-
-      elsif Equals_No_Case (Normalized, "ascii") then
-         for Ch in Character loop
-            if Character'Pos (Ch) <= 16#7F# then
-               Class.Members (Ch) := True;
-            end if;
-         end loop;
-
-      elsif Equals_No_Case (Normalized, "l")
-        or else Equals_No_Case (Normalized, "lu")
-        or else Equals_No_Case (Normalized, "ll")
-        or else Equals_No_Case (Normalized, "lt")
-        or else Equals_No_Case (Normalized, "lm")
-        or else Equals_No_Case (Normalized, "lo")
-        or else Equals_No_Case (Normalized, "alpha")
-        or else Equals_No_Case (Normalized, "alphabetic")
-      then
-         Add_Alpha (Class);
-
-      elsif Equals_No_Case (Normalized, "u")
-        or else Equals_No_Case (Normalized, "upper")
-        or else Equals_No_Case (Normalized, "uppercase")
-      then
-         Add_Upper (Class);
-
-      elsif Equals_No_Case (Normalized, "l")
-        or else Equals_No_Case (Normalized, "lower")
-        or else Equals_No_Case (Normalized, "lowercase")
-      then
-         Add_Lower (Class);
-
-      elsif Equals_No_Case (Normalized, "n")
-        or else Equals_No_Case (Normalized, "nd")
-        or else Equals_No_Case (Normalized, "digit")
-        or else Equals_No_Case (Normalized, "decimal")
-        or else Equals_No_Case (Normalized, "number")
-      then
-         Add_Digit (Class);
-
-      elsif Equals_No_Case (Normalized, "xdigit")
-        or else Equals_No_Case (Normalized, "hex")
-        or else Equals_No_Case (Normalized, "hexidigit")
-      then
-         Add_Xdigit (Class);
-
-      elsif Equals_No_Case (Normalized, "space")
-        or else Equals_No_Case (Normalized, "whitespace")
-      then
-         Add_Whitespace (Class);
-
-      elsif Equals_No_Case (Normalized, "word") then
-         Add_Word (Class);
-
-      elsif Equals_No_Case (Normalized, "punct")
-        or else Equals_No_Case (Normalized, "punctuation")
-      then
-         Add_Punct (Class);
-
-      elsif Equals_No_Case (Normalized, "graph") then
-         Add_Graph (Class);
-
-      elsif Equals_No_Case (Normalized, "print") then
-         Add_Print (Class);
-
-      elsif Equals_No_Case (Normalized, "cntrl")
-        or else Equals_No_Case (Normalized, "control")
-      then
-         Add_Cntrl (Class);
-
-      elsif Equals_No_Case (Normalized, "blank") then
-         Add_Blank (Class);
-
-      else
-         Good := False;
-         return;
-      end if;
-
-      Good := True;
    end Apply_Unicode_Property;
 
    procedure Parse_Unicode_Property
@@ -484,8 +542,23 @@ package body Regexp is
       if Pos > Nat (Pattern'Last)
         or else Pattern (Positive (Pos)) not in 'p' | 'P'
         or else Pos + 1 > Nat (Pattern'Last)
-        or else Pattern (Positive (Pos + 1)) /= '{'
       then
+         return;
+      end if;
+
+      if Pattern (Positive (Pos + 1)) /= '{' then
+         Name (1) := Pattern (Positive (Pos + 1));
+         Apply_Unicode_Property (Name (1 .. 1), Class, Good);
+         if not Good then
+            Offset := Pos + 1;
+            return;
+         end if;
+         if Pattern (Positive (Pos)) = 'P' then
+            Class.Negated := not Class.Negated;
+         end if;
+         Pos := Pos + 2;
+         Status := Compile_Ok;
+         Offset := Pos;
          return;
       end if;
 
@@ -521,7 +594,7 @@ package body Regexp is
       end if;
 
       if Pattern (Positive (Pos)) = 'P' then
-         Class.Negated := True;
+         Class.Negated := not Class.Negated;
       end if;
 
       Pos := Name_Last + 1;
@@ -530,89 +603,59 @@ package body Regexp is
       Good := True;
    end Parse_Unicode_Property;
 
-   procedure Add_Range (Class : in out Character_Class; First, Last : Character) is
+   procedure Append_Expression
+     (Target : in out Character_Class;
+      Source : Character_Class)
+   is
    begin
-      for Pos in Character'Pos (First) .. Character'Pos (Last) loop
-         Class.Members (Character'Val (Pos)) := True;
+      for Index in 1 .. Source.Count loop
+         Append_Class_Token (Target, Source.Tokens (Index));
       end loop;
-   end Add_Range;
+      if Source.Negated then
+         Append_Class_Token (Target, (Kind => Class_Not, others => <>));
+      end if;
+      Target.Overflowed := Target.Overflowed or else Source.Overflowed;
+   end Append_Expression;
 
-   --  Append one code-point interval (> U+00FF) to a compile-time class; a full
-   --  interval table is dropped silently rather than corrupting the class.
-   procedure Add_Hi_Interval (Class : in out Character_Class; Lo, Hi : Code_Point) is
+   procedure Materialize_Negation (Class : in out Character_Class) is
    begin
-      if Hi >= Lo and then Class.Hi_Count < Max_Class_Intervals then
-         Class.Hi_Count := Class.Hi_Count + 1;
-         Class.Hi_Ranges (Class.Hi_Count) := (Lo, Hi);
+      if Class.Negated then
+         Append_Class_Token (Class, (Kind => Class_Not, others => <>));
+         Class.Negated := False;
       end if;
-   end Add_Hi_Interval;
+   end Materialize_Negation;
 
-   --  Add a code-point range: the <= U+00FF part goes in the byte-set Members,
-   --  the > U+00FF part becomes an interval.
-   procedure Add_Code_Range (Class : in out Character_Class; Lo, Hi : Code_Point) is
+   procedure Combine
+     (Target : in out Character_Class;
+      Source : Character_Class;
+      Kind   : Class_Token_Kind)
+   is
    begin
-      if Lo <= 16#FF# then
-         for P in Natural (Lo) .. Natural (Code_Point'Min (Hi, 16#FF#)) loop
-            Class.Members (Character'Val (P)) := True;
-         end loop;
+      if Target.Count = 0 then
+         Target := Source;
+         return;
       end if;
-      if Hi > 16#FF# then
-         Add_Hi_Interval (Class, Code_Point'Max (Lo, 16#100#), Hi);
-      end if;
-   end Add_Code_Range;
+      Materialize_Negation (Target);
+      Append_Expression (Target, Source);
+      Append_Class_Token (Target, (Kind => Kind, others => <>));
+   end Combine;
 
    procedure Merge (Target : in out Character_Class; Source : Character_Class) is
    begin
-      if Source.Negated then
-         for Ch in Character loop
-            Target.Members (Ch) := Target.Members (Ch) or else not Source.Members (Ch);
-         end loop;
-         --  A negated ASCII predefined class (\D, \W, \S) contains every code
-         --  point above U+00FF, so contribute that whole range.
-         Add_Hi_Interval (Target, 16#100#, Max_Code_Point);
-      else
-         for Ch in Character loop
-            Target.Members (Ch) := Target.Members (Ch) or else Source.Members (Ch);
-         end loop;
-         for K in 1 .. Source.Hi_Count loop
-            Add_Hi_Interval (Target, Source.Hi_Ranges (K).Lo, Source.Hi_Ranges (K).Hi);
-         end loop;
-      end if;
+      Combine (Target, Source, Class_Union);
    end Merge;
-
-   function Contains (Class : Character_Class; Ch : Character) return Boolean is
-     (if Class.Negated then not Class.Members (Ch) else Class.Members (Ch));
 
    procedure Intersect (Target : in out Character_Class; Source : Character_Class) is
    begin
-      for Ch in Character loop
-         Target.Members (Ch) := Contains (Target, Ch) and then Contains (Source, Ch);
-      end loop;
-      --  A code point > U+00FF survives only if Source also contains it; a
-      --  positive ASCII source contains none, so drop the high intervals, while
-      --  a negated ASCII source contains them all, so keep them.
-      if not Source.Negated then
-         Target.Hi_Count := 0;
-      end if;
-      Target.Negated := False;
+      Combine (Target, Source, Class_Intersection);
    end Intersect;
 
    procedure Subtract (Target : in out Character_Class; Source : Character_Class) is
    begin
-      for Ch in Character loop
-         Target.Members (Ch) := Contains (Target, Ch) and then not Contains (Source, Ch);
-      end loop;
-      --  A negated ASCII source contains every high code point, so subtracting it
-      --  removes them all; a positive ASCII source removes none.
-      if Source.Negated then
-         Target.Hi_Count := 0;
-      end if;
-      Target.Negated := False;
+      Combine (Target, Source, Class_Subtraction);
    end Subtract;
 
-   --  Copy a compiled class into the shared per-Regexp interval pool, returning
-   --  the compact form stored in the Node_Class state. High intervals that would
-   --  overflow the pool are dropped rather than corrupting indices.
+   --  Copy a class's postfix expression into the compiled regexp's shared pool.
    procedure Store_Class
      (Expr   : in out Regexp;
       C      : Character_Class;
@@ -621,67 +664,122 @@ package body Regexp is
       First : Class_Pool_Count := 0;
       Count : Class_Pool_Count := 0;
    begin
-      if C.Hi_Count > 0 and then Expr.Class_Pool_Used < Max_Class_Pool then
+      if C.Count > 0 and then Expr.Class_Pool_Used < Max_Class_Pool then
          First := Expr.Class_Pool_Used + 1;
-         for K in 1 .. C.Hi_Count loop
+         for K in 1 .. C.Count loop
             exit when Expr.Class_Pool_Used = Max_Class_Pool;
             Expr.Class_Pool_Used := Expr.Class_Pool_Used + 1;
-            Expr.Class_Pool (Expr.Class_Pool_Used) := C.Hi_Ranges (K);
+            Expr.Class_Pool (Expr.Class_Pool_Used) := C.Tokens (K);
             Count := Count + 1;
          end loop;
       end if;
       if Count = 0 then
          First := 0;
       end if;
-      Result := (Negated  => C.Negated,
-                 Members  => C.Members,
-                 Hi_First => First,
-                 Hi_Count => Count);
+      Result := (Negated => C.Negated, First => First, Count => Count);
    end Store_Class;
 
-   --  Byte membership for a stored class (ASCII_Mode matching).
-   function Matches_Stored_Byte
-     (Class : Stored_Class; Ch : Character; Case_Sensitive : Boolean) return Boolean
-   is
-      Hit : Boolean := Class.Members (Ch);
-   begin
-      if not Case_Sensitive then
-         Hit := Hit or else Class.Members (Fold (Ch)) or else Class.Members (Upper (Ch));
-      end if;
-      return (if Class.Negated then not Hit else Hit);
-   end Matches_Stored_Byte;
-
-   --  Code-point membership for a stored class (UTF_8_Mode matching).
-   function Matches_Stored_CP
-     (Class          : Stored_Class;
-      Pool           : Class_Pool_Array;
+   function Leaf_Matches
+     (Token          : Class_Token;
       CP             : Code_Point;
-      Case_Sensitive : Boolean)
-      return Boolean
+      Mode           : Character_Mode_Type;
+      Case_Sensitive : Boolean) return Boolean
    is
-      Hit : Boolean := False;
+      function Direct (Value : Code_Point) return Boolean is
+      begin
+         case Token.Kind is
+            when Class_Range =>
+               return Value >= Token.Lo and then Value <= Token.Hi;
+            when Class_Property =>
+               return Token.Property in 1 .. Natural (Regexp_Unicode_Properties.Property_Id'Last)
+                 and then Regexp_Unicode_Properties.Matches
+                   (Regexp_Unicode_Properties.Property_Id (Token.Property),
+                    Regexp_Unicode_Properties.Code_Point (Value));
+            when others =>
+               return False;
+         end case;
+      end Direct;
+
+      Hit    : constant Boolean := Direct (CP);
+      Values : Regexp_Unicode_Case.Equivalent_Array;
+      Count  : Natural;
    begin
-      if CP <= 16#FF# then
-         declare
-            Ch : constant Character := Character'Val (Natural (CP));
-         begin
-            Hit := Class.Members (Ch);
-            if not Case_Sensitive then
-               Hit := Hit or else Class.Members (Fold (Ch)) or else Class.Members (Upper (Ch));
-            end if;
-         end;
-      elsif Class.Hi_Count > 0
-        and then Class.Hi_First >= 1
-        and then Class.Hi_First + Class.Hi_Count - 1 <= Max_Class_Pool
-      then
-         for K in Class.Hi_First .. Class.Hi_First + Class.Hi_Count - 1 loop
-            if CP >= Pool (K).Lo and then CP <= Pool (K).Hi then
-               Hit := True;
+      if Hit or else Case_Sensitive then
+         return Hit;
+      elsif Mode = ASCII_Mode then
+         if CP <= 16#FF# then
+            declare
+               Ch : constant Character := Character'Val (Natural (CP));
+            begin
+               return Direct (Character'Pos (Fold (Ch)))
+                 or else Direct (Character'Pos (Upper (Ch)));
+            end;
+         end if;
+      else
+         Regexp_Unicode_Case.Equivalents
+           (Regexp_Unicode_Case.Code_Point (CP), Values, Count);
+         for Index in 1 .. Count loop
+            if Direct (Code_Point (Values (Index))) then
+               return True;
             end if;
          end loop;
       end if;
-      return (if Class.Negated then not Hit else Hit);
-   end Matches_Stored_CP;
+      return False;
+   end Leaf_Matches;
+
+   function Matches_Stored
+     (Class          : Stored_Class;
+      Pool           : Class_Pool_Array;
+      CP             : Code_Point;
+      Mode           : Character_Mode_Type;
+      Case_Sensitive : Boolean)
+      return Boolean
+   is
+      Stack : array (Positive range 1 .. Max_Class_Tokens) of Boolean := [others => False];
+      Last  : Natural := 0;
+   begin
+      if Class.Count = 0 or else Class.First = 0
+        or else Class.First + Class.Count - 1 > Max_Class_Pool
+      then
+         return False;
+      end if;
+
+      for Index in Class.First .. Class.First + Class.Count - 1 loop
+         case Pool (Index).Kind is
+            when Class_Range | Class_Property =>
+               if Last = Stack'Last then
+                  return False;
+               end if;
+               Last := Last + 1;
+               Stack (Last) := Leaf_Matches (Pool (Index), CP, Mode, Case_Sensitive);
+            when Class_Not =>
+               if Last = 0 then
+                  return False;
+               end if;
+               Stack (Last) := not Stack (Last);
+            when Class_Union | Class_Intersection | Class_Subtraction =>
+               if Last < 2 then
+                  return False;
+               end if;
+               case Pool (Index).Kind is
+                  when Class_Union =>
+                     Stack (Last - 1) := Stack (Last - 1) or else Stack (Last);
+                  when Class_Intersection =>
+                     Stack (Last - 1) := Stack (Last - 1) and then Stack (Last);
+                  when Class_Subtraction =>
+                     Stack (Last - 1) := Stack (Last - 1) and then not Stack (Last);
+                  when others =>
+                     null;
+               end case;
+               Last := Last - 1;
+         end case;
+      end loop;
+
+      if Last /= 1 then
+         return False;
+      end if;
+      return (if Class.Negated then not Stack (1) else Stack (1));
+   end Matches_Stored;
 
    --  The number of bytes the matcher consumes at Pos: one code point in
    --  UTF_8_Mode, one byte otherwise. Every consuming node and the outer step
@@ -692,14 +790,78 @@ package body Regexp is
    is
       CP : Code_Point;
       L  : Positive;
+      Valid : Boolean;
    begin
-      if Expr.Compiled_Mode = UTF_8_Mode then
-         Decode_Utf8 (Text, Pos, CP, L);
+      if Expr.Compiled_Mode = UTF_8_Mode
+        and then not Expr.Has_Mixed_Character_Modes
+      then
+         Decode_Utf8 (Text, Pos, CP, L, Valid);
          return L;
       else
          return 1;
       end if;
    end Step_Width;
+
+   function Node_Step_Width (Node : State; Text : String; Pos : Positive) return Positive
+     with Pre  => Pos in Text'Range,
+          Post => Node_Step_Width'Result - 1 <= Text'Last - Pos
+   is
+      CP     : Code_Point;
+      Length : Positive;
+      Valid  : Boolean;
+   begin
+      if Node.Character_Mode = UTF_8_Mode then
+         Decode_Utf8 (Text, Pos, CP, Length, Valid);
+         return Length;
+      else
+         return 1;
+      end if;
+   end Node_Step_Width;
+
+   function Input_Unit_Is_Valid
+     (Node : State; Text : String; Pos : Positive) return Boolean
+     with Pre => Pos in Text'Range
+   is
+      CP     : Code_Point;
+      Length : Positive;
+      Valid  : Boolean;
+   begin
+      if Node.Character_Mode = ASCII_Mode then
+         return True;
+      end if;
+      Decode_Utf8 (Text, Pos, CP, Length, Valid);
+      return Valid;
+   end Input_Unit_Is_Valid;
+
+   function Any_Matches
+     (Expr : Regexp; Node : State; Text : String; Pos : Positive; Options : Match_Options)
+      return Boolean
+   is
+   begin
+      return Input_Unit_Is_Valid (Node, Text, Pos)
+        and then
+          (Effective_Dot_Matches_Newline (Node, Options)
+           or else
+             (Text (Pos) /= Character'Val (10)
+              and then Text (Pos) /= Character'Val (13)));
+   end Any_Matches;
+
+   --  Advance a one-based match offset by one input unit. Zero-length match
+   --  iteration and overlapping searches must use the same character width
+   --  as consuming matcher states, or UTF-8 mode can restart inside a code
+   --  point.
+   function Next_Input_Offset
+     (Expr : Regexp;
+      Text : String;
+      From : Positive) return Positive
+     with Pre  => From <= Text'Length,
+          Post => Next_Input_Offset'Result > From
+                  and then Next_Input_Offset'Result <= Text'Length + 1
+   is
+      Absolute : constant Positive := Text'First + From - 1;
+   begin
+      return From + Step_Width (Expr, Text, Absolute);
+   end Next_Input_Offset;
 
    --  Whether a Node_Class state matches the input unit at Pos, honouring the
    --  compiled character mode (code point in UTF_8_Mode, byte otherwise).
@@ -710,15 +872,47 @@ package body Regexp is
    is
       CP : Code_Point;
       L  : Positive;   --  the code point's width; not needed here beyond decoding
+      Valid : Boolean;
    begin
-      if Expr.Compiled_Mode = UTF_8_Mode then
-         Decode_Utf8 (Text, Pos, CP, L);
+      if Node.Character_Mode = UTF_8_Mode then
+         Decode_Utf8 (Text, Pos, CP, L, Valid);
          pragma Assert (L >= 1);   --  consume L (Decode guarantees 1 .. 4)
-         return Matches_Stored_CP (Node.Class, Expr.Class_Pool, CP, Case_Sensitive);
+         return Valid
+           and then Matches_Stored
+             (Node.Class, Expr.Class_Pool, CP, UTF_8_Mode, Case_Sensitive);
       else
-         return Matches_Stored_Byte (Node.Class, Text (Pos), Case_Sensitive);
+         return Matches_Stored
+           (Node.Class,
+            Expr.Class_Pool,
+            Code_Point (Character'Pos (Text (Pos))),
+            ASCII_Mode,
+            Case_Sensitive);
       end if;
    end Class_Matches;
+
+   function Char_Matches
+     (Expr           : Regexp;
+      Node           : State;
+      Text           : String;
+      Pos            : Positive;
+      Case_Sensitive : Boolean)
+      return Boolean
+     with Pre => Pos in Text'Range
+   is
+      Point  : Code_Point;
+      Length : Positive;
+      Valid  : Boolean;
+   begin
+      if Node.Character_Mode = UTF_8_Mode then
+         Decode_Utf8 (Text, Pos, Point, Length, Valid);
+         pragma Assert (Length >= 1);
+         return Valid
+           and then Equal_Code_Points
+             (Code_Point (Character'Pos (Node.Ch)), Point, Case_Sensitive);
+      else
+         return Equal_Chars (Node.Ch, Text (Pos), Case_Sensitive);
+      end if;
+   end Char_Matches;
 
    procedure Append_Out (Frag : in out Fragment; Item : Patch; Ok : out Boolean) is
    begin
@@ -843,7 +1037,8 @@ package body Regexp is
       Frag       : out Fragment;
       Ch         : Character := Character'Val (0);
       Class      : Character_Class := (others => <>);
-      Modes      : Scoped_Options := (others => Option_Inherit))
+      Modes      : Scoped_Options := (others => Option_Inherit);
+      Character_Mode : Character_Mode_Type := ASCII_Mode)
    is
       Index : State_Index;
       Ok    : Boolean;
@@ -862,6 +1057,10 @@ package body Regexp is
          Expression.States (Positive (Index)).Class := Stored;
       end;
       Expression.States (Positive (Index)).Modes := Modes;
+      Expression.States (Positive (Index)).Character_Mode := Character_Mode;
+      if Character_Mode /= Expression.Compiled_Mode then
+         Expression.Has_Mixed_Character_Modes := True;
+      end if;
       Frag.Start := Index;
       Append_Out (Frag, (State => Index, Field => Patch_Out_1), Ok);
       if not Ok then
@@ -898,6 +1097,7 @@ package body Regexp is
       Capture    : Positive;
       Max_States : Positive;
       Modes      : Scoped_Options;
+      Character_Mode : Character_Mode_Type;
       Frag       : out Fragment)
    is
       Index : State_Index;
@@ -911,6 +1111,10 @@ package body Regexp is
 
       Expression.States (Positive (Index)).Capture := Capture;
       Expression.States (Positive (Index)).Modes := Modes;
+      Expression.States (Positive (Index)).Character_Mode := Character_Mode;
+      if Character_Mode /= Expression.Compiled_Mode then
+         Expression.Has_Mixed_Character_Modes := True;
+      end if;
       Expression.Has_Backreferences := True;
       Frag.Start := Index;
       Append_Out (Frag, (State => Index, Field => Patch_Out_1), Ok);
@@ -1575,6 +1779,7 @@ package body Regexp is
 
    procedure Escape_Class
      (Escaped : Character;
+      Mode    : Character_Mode_Type;
       Class   : out Character_Class;
       Single  : out Boolean;
       Ch      : out Character;
@@ -1588,19 +1793,19 @@ package body Regexp is
 
       case Escaped is
          when 'd' =>
-            Add_Digit (Class);
+            Add_Digit (Class, Mode);
          when 'D' =>
-            Add_Digit (Class);
+            Add_Digit (Class, Mode);
             Class.Negated := True;
          when 'w' =>
-            Add_Word (Class);
+            Add_Word (Class, Mode);
          when 'W' =>
-            Add_Word (Class);
+            Add_Word (Class, Mode);
             Class.Negated := True;
          when 's' =>
-            Add_Whitespace (Class);
+            Add_Whitespace (Class, Mode);
          when 'S' =>
-            Add_Whitespace (Class);
+            Add_Whitespace (Class, Mode);
             Class.Negated := True;
          when 'h' =>
             Add_Horizontal_Whitespace (Class);
@@ -1613,11 +1818,11 @@ package body Regexp is
             Add_Vertical_Whitespace (Class);
             Class.Negated := True;
          when 'b' =>
-            Class.Members (Character'Val (8)) := True;
+            Add_Code_Range (Class, 8, 8);
          when '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '\' | '^' | '$' | '-' | '|' =>
             Ch := Escaped;
             Single := True;
-            Class.Members (Ch) := True;
+            Add_Code_Range (Class, Character'Pos (Ch), Character'Pos (Ch));
          when others =>
             Good := False;
             return;
@@ -1769,7 +1974,7 @@ package body Regexp is
                return;
             end if;
 
-            Escape_Class (Pattern (Positive (Pos)), Item, Single, Ch, Good);
+            Escape_Class (Pattern (Positive (Pos)), Mode, Item, Single, Ch, Good);
             if not Good then
                Status := Invalid_Escape;
                Offset := Pos;
@@ -1784,8 +1989,9 @@ package body Regexp is
             declare
                CP  : Code_Point;
                Len : Positive;
+               Valid : Boolean;
             begin
-               Decode_Utf8 (Pattern, Positive (Pos), CP, Len);
+               Decode_Utf8 (Pattern, Positive (Pos), CP, Len, Valid);
                Ch := Pattern (Positive (Pos));
                Code := CP;
                Single := True;
@@ -1797,7 +2003,7 @@ package body Regexp is
             Ch := Pattern (Positive (Pos));
             Code := Code_Point (Character'Pos (Ch));
             Single := True;
-            Item.Members (Ch) := True;
+            Add_Code_Range (Item, Code, Code);
             Advance (Pos);
             Good := True;
          end if;
@@ -1915,7 +2121,15 @@ package body Regexp is
          return;
       end if;
 
-      Class.Negated := Negated;
+      if Class.Overflowed then
+         Status := Too_Many_States;
+         Offset := Pos;
+         return;
+      end if;
+
+      if Negated then
+         Class.Negated := not Class.Negated;
+      end if;
       Advance (Pos);
       Good := True;
       return;
@@ -1923,6 +2137,7 @@ package body Regexp is
 
    procedure Escape_Atom
      (Escaped : Character;
+      Mode    : Character_Mode_Type;
       Kind    : out Node_Kind;
       Ch      : out Character;
       Class   : out Character_Class;
@@ -1937,24 +2152,24 @@ package body Regexp is
       case Escaped is
          when 'd' =>
             Kind := Node_Class;
-            Add_Digit (Class);
+            Add_Digit (Class, Mode);
          when 'D' =>
             Kind := Node_Class;
-            Add_Digit (Class);
+            Add_Digit (Class, Mode);
             Class.Negated := True;
          when 'w' =>
             Kind := Node_Class;
-            Add_Word (Class);
+            Add_Word (Class, Mode);
          when 'W' =>
             Kind := Node_Class;
-            Add_Word (Class);
+            Add_Word (Class, Mode);
             Class.Negated := True;
          when 's' =>
             Kind := Node_Class;
-            Add_Whitespace (Class);
+            Add_Whitespace (Class, Mode);
          when 'S' =>
             Kind := Node_Class;
-            Add_Whitespace (Class);
+            Add_Whitespace (Class, Mode);
             Class.Negated := True;
          when 'h' =>
             Kind := Node_Class;
@@ -2019,6 +2234,7 @@ package body Regexp is
       procedure Parse_Expression
         (Stop_At_Close : Boolean;
          Modes         : Scoped_Options;
+         Mode          : Character_Mode_Type;
          Expr          : out Fragment;
          Closing_Found : out Boolean;
          Status        : out Compile_Status;
@@ -2060,6 +2276,7 @@ package body Regexp is
          Saved_Capture_Name_Lengths : Capture_Name_Length_Array;
          Option_Pos       : Natural;
          Option_Modes     : Scoped_Options;
+         Option_Character_Mode : Character_Mode_Type;
          Option_Negating  : Boolean;
          Option_Had_Item  : Boolean;
          Option_Is_Group  : Boolean;
@@ -2137,7 +2354,7 @@ package body Regexp is
                     and then Pattern (Positive (Pos + 2)) = ':'
                   then
                      Pos := Pos + 3;
-                     Parse_Expression (True, Modes, Atom, Group_Closed, Status, Offset, Ok);
+                     Parse_Expression (True, Modes, Mode, Atom, Group_Closed, Status, Offset, Ok);
                      if not Ok then
                         return;
                      elsif not Group_Closed then
@@ -2155,7 +2372,7 @@ package body Regexp is
                         return;
                      end if;
                      Pos := Pos + 3;
-                     Parse_Expression (True, Modes, Atom, Group_Closed, Status, Offset, Ok);
+                     Parse_Expression (True, Modes, Mode, Atom, Group_Closed, Status, Offset, Ok);
                      if not Ok then
                         return;
                      elsif not Group_Closed then
@@ -2188,7 +2405,7 @@ package body Regexp is
                         Saved_Capture_Names := Result.Expression.Capture_Names;
                         Saved_Capture_Name_Lengths := Result.Expression.Capture_Name_Lengths;
                         Pos := Pos + 3;
-                        Parse_Expression (True, Modes, Lookahead_Atom, Group_Closed, Status, Offset, Ok);
+                        Parse_Expression (True, Modes, Mode, Lookahead_Atom, Group_Closed, Status, Offset, Ok);
                         if not Ok then
                            return;
                         elsif not Group_Closed then
@@ -2225,7 +2442,7 @@ package body Regexp is
                         Saved_Capture_Names := Result.Expression.Capture_Names;
                         Saved_Capture_Name_Lengths := Result.Expression.Capture_Name_Lengths;
                         Pos := Pos + 4;
-                        Parse_Expression (True, Modes, Lookahead_Atom, Group_Closed, Status, Offset, Ok);
+                        Parse_Expression (True, Modes, Mode, Lookahead_Atom, Group_Closed, Status, Offset, Ok);
                         if not Ok then
                            return;
                         elsif not Group_Closed then
@@ -2253,10 +2470,11 @@ package body Regexp is
                      end;
                   elsif Pos + 2 <= Nat (Pattern'Last)
                     and then Pattern (Positive (Pos + 1)) = '?'
-                    and then Pattern (Positive (Pos + 2)) in 'i' | 'm' | 's' | '-'
+                    and then Pattern (Positive (Pos + 2)) in 'i' | 'm' | 's' | 'u' | '-'
                   then
                      Option_Pos := Pos + 2;
                      Option_Modes := Modes;
+                     Option_Character_Mode := Mode;
                      Option_Negating := False;
                      Option_Had_Item := False;
                      Option_Is_Group := False;
@@ -2278,6 +2496,10 @@ package body Regexp is
                            when 's' =>
                               Option_Modes.Dot_Matches_Newline :=
                                 (if Option_Negating then Option_Off else Option_On);
+                              Option_Had_Item := True;
+                           when 'u' =>
+                              Option_Character_Mode :=
+                                (if Option_Negating then ASCII_Mode else UTF_8_Mode);
                               Option_Had_Item := True;
                            when '-' =>
                               if Option_Negating then
@@ -2301,7 +2523,9 @@ package body Regexp is
                      end if;
 
                      Pos := Option_Pos + 1;
-                     Parse_Expression (True, Option_Modes, Atom, Group_Closed, Status, Offset, Ok);
+                     Parse_Expression
+                       (True, Option_Modes, Option_Character_Mode,
+                        Atom, Group_Closed, Status, Offset, Ok);
                      if not Ok then
                         return;
                      elsif not Group_Closed then
@@ -2389,7 +2613,7 @@ package body Regexp is
                         return;
                      end if;
 
-                     Parse_Expression (True, Modes, Atom, Group_Closed, Status, Offset, Ok);
+                     Parse_Expression (True, Modes, Mode, Atom, Group_Closed, Status, Offset, Ok);
                      if not Ok then
                         return;
                      elsif not Group_Closed then
@@ -2430,23 +2654,23 @@ package body Regexp is
                when '.' =>
                   Kind := Node_Any;
                   Advance (Pos);
-                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes);
+                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
 
                when '^' =>
                   Kind := Node_Start_Line;
                   Advance (Pos);
-                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes);
+                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
 
                when '$' =>
                   Kind := Node_End_Line;
                   Advance (Pos);
-                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes);
+                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
 
                when '[' =>
                   declare
                      Before_Class : constant Natural := Pos;
                   begin
-                     Parse_Class (Pattern, Pos, Class, Local_Status, Local_Offset, Ok, Character_Mode);
+                     Parse_Class (Pattern, Pos, Class, Local_Status, Local_Offset, Ok, Mode);
                      if not Ok then
                         Status := Local_Status;
                         Offset := Relative_Offset (Pattern'First, Local_Offset);
@@ -2458,7 +2682,7 @@ package body Regexp is
                      end if;
                   end;
                   Kind := Node_Class;
-                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes);
+                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
 
                when '\' =>
                   Advance (Pos);
@@ -2476,7 +2700,7 @@ package body Regexp is
                      end if;
                      Advance (Pos);
                      Backreference_Fragment
-                       (Result.Expression, Positive (Backref_Number), Max_States, Modes, Atom);
+                       (Result.Expression, Positive (Backref_Number), Max_States, Modes, Mode, Atom);
                   elsif Pattern (Positive (Pos)) = 'k'
                     and then Pos + 1 <= Nat (Pattern'Last)
                     and then Pattern (Positive (Pos + 1)) = '<'
@@ -2510,7 +2734,7 @@ package body Regexp is
                      end if;
                      Pos := Backref_Name_Last + 1;
                      Backreference_Fragment
-                       (Result.Expression, Positive (Backref_Number), Max_States, Modes, Atom);
+                       (Result.Expression, Positive (Backref_Number), Max_States, Modes, Mode, Atom);
                   elsif Pattern (Positive (Pos)) in 'p' | 'P' then
                      Parse_Unicode_Property (Pattern, Pos, Class, Local_Status, Local_Offset, Ok);
                      if not Ok then
@@ -2519,20 +2743,20 @@ package body Regexp is
                         return;
                      end if;
                      Kind := Node_Class;
-                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes);
+                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
                   else
-                     Escape_Atom (Pattern (Positive (Pos)), Kind, Ch, Class, Ok);
+                     Escape_Atom (Pattern (Positive (Pos)), Mode, Kind, Ch, Class, Ok);
                      if not Ok then
                         Status := Invalid_Escape;
                         Offset := Relative_Offset (Pattern'First, Pos);
                         return;
                      end if;
                      Advance (Pos);
-                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes);
+                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
                   end if;
 
                when others =>
-                  if Character_Mode = UTF_8_Mode
+                  if Mode = UTF_8_Mode
                     and then Character'Pos (Pattern (Positive (Pos))) >= 16#80#
                   then
                      --  A multibyte literal must match a whole code point; a
@@ -2542,18 +2766,20 @@ package body Regexp is
                      declare
                         CP  : Code_Point;
                         Len : Positive;
+                        Valid : Boolean;
                      begin
-                        Decode_Utf8 (Pattern, Positive (Pos), CP, Len);
+                        Decode_Utf8 (Pattern, Positive (Pos), CP, Len, Valid);
                         Class := (others => <>);
                         Add_Code_Range (Class, CP, CP);
                         Pos := Pos + Len;
-                        Atom_Fragment (Result.Expression, Node_Class, Max_States, Atom, Ch, Class, Modes);
+                        Atom_Fragment
+                          (Result.Expression, Node_Class, Max_States, Atom, Ch, Class, Modes, Mode);
                      end;
                   else
                      Kind := Node_Char;
                      Ch := Pattern (Positive (Pos));
                      Advance (Pos);
-                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes);
+                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
                   end if;
             end case;
 
@@ -2748,7 +2974,8 @@ package body Regexp is
       end if;
 
       Parse_Expression
-        (False, (others => Option_Inherit), Alternatives, Closed, Status, Offset, Ok);
+        (False, (others => Option_Inherit), Character_Mode,
+         Alternatives, Closed, Status, Offset, Ok);
       if not Ok then
          Result.Status := Status;
          Result.Error_Offset := Offset;
@@ -2919,6 +3146,7 @@ package body Regexp is
                Dot_Matches_Newline => Option_Inherit,
                Multiline_Anchors => Option_Inherit,
                Free_Spacing => Option_Inherit)
+              or else Node.Character_Mode /= Expression.Compiled_Mode
             then
                Result.Has_Scoped_Options := True;
             end if;
@@ -3438,12 +3666,13 @@ package body Regexp is
    function Compile_Literal
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
    begin
       if Pattern'Length = 0 then
-         return Compile (Pattern, Max_Pattern_Length, Max_States);
+         return Compile (Pattern, Max_Pattern_Length, Max_States, Character_Mode);
       elsif Pattern'Length > Max_Pattern_Length then
          return
            (Status       => Pattern_Too_Long,
@@ -3453,7 +3682,7 @@ package body Regexp is
 
       declare
          Escaped : constant String := Escape_Literal (Pattern);
-         Result  : Compile_Result := Compile (Escaped, Escaped'Length, Max_States);
+         Result  : Compile_Result := Compile (Escaped, Escaped'Length, Max_States, Character_Mode);
       begin
          if Result.Status = Compile_Ok then
             Store_Source (Result.Expression, Pattern, Source_Literal);
@@ -3466,7 +3695,8 @@ package body Regexp is
      (Text               : String;
       Literals           : Text_Range_Array;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
       Pattern       : String (1 .. Max_Pattern_Length) := (others => Character'Val (0));
@@ -3474,7 +3704,7 @@ package body Regexp is
       Status        : Copy_Status;
    begin
       if Literals'Length = 0 then
-         return Compile ("", Max_Pattern_Length, Max_States);
+         return Compile ("", Max_Pattern_Length, Max_States, Character_Mode);
       end if;
 
       Build_Literal_Alternation (Text, Literals, Pattern, Last, Status);
@@ -3489,7 +3719,7 @@ package body Regexp is
             return (Status => Pattern_Too_Long, Expression => <>, Error_Offset => Max_Pattern_Length + 1);
          end if;
          declare
-            Result : Compile_Result := Compile ("(?:)", Max_Pattern_Length, Max_States);
+            Result : Compile_Result := Compile ("(?:)", Max_Pattern_Length, Max_States, Character_Mode);
          begin
             if Result.Status = Compile_Ok then
                Store_Source (Result.Expression, "(?:)", Source_Literal_Set);
@@ -3499,7 +3729,8 @@ package body Regexp is
       end if;
 
       declare
-         Result : Compile_Result := Compile (Pattern (1 .. Last), Max_Pattern_Length, Max_States);
+         Result : Compile_Result :=
+           Compile (Pattern (1 .. Last), Max_Pattern_Length, Max_States, Character_Mode);
       begin
          if Result.Status = Compile_Ok then
             Store_Source (Result.Expression, Pattern (1 .. Last), Source_Literal_Set);
@@ -3512,7 +3743,8 @@ package body Regexp is
      (Text               : String;
       Literals           : Text_Range_Array;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
       Pattern       : String (1 .. Max_Pattern_Length) := (others => Character'Val (0));
@@ -3520,7 +3752,7 @@ package body Regexp is
       Status        : Copy_Status;
    begin
       if Literals'Length = 0 then
-         return Compile ("", Max_Pattern_Length, Max_States);
+         return Compile ("", Max_Pattern_Length, Max_States, Character_Mode);
       end if;
 
       Build_Literal_Word_Alternation (Text, Literals, Pattern, Last, Status);
@@ -3531,7 +3763,8 @@ package body Regexp is
       end if;
 
       declare
-         Result : Compile_Result := Compile (Pattern (1 .. Last), Max_Pattern_Length, Max_States);
+         Result : Compile_Result :=
+           Compile (Pattern (1 .. Last), Max_Pattern_Length, Max_States, Character_Mode);
       begin
          if Result.Status = Compile_Ok then
             Store_Source (Result.Expression, Pattern (1 .. Last), Source_Literal_Word_Set);
@@ -3547,7 +3780,8 @@ package body Regexp is
       Literal            : Boolean;
       Kind               : Pattern_Source_Kind;
       Max_Pattern_Length : Positive;
-      Max_States         : Positive)
+      Max_States         : Positive;
+      Character_Mode     : Character_Mode_Type)
       return Compile_Result
    is
    begin
@@ -3560,7 +3794,8 @@ package body Regexp is
 
          declare
             Generated : constant String := Prefix & Inner & Suffix;
-            Result    : Compile_Result := Compile (Generated, Max_Pattern_Length, Max_States);
+            Result    : Compile_Result :=
+              Compile (Generated, Max_Pattern_Length, Max_States, Character_Mode);
          begin
             if Result.Status = Compile_Ok then
                Store_Source (Result.Expression, Generated, Kind);
@@ -3573,61 +3808,79 @@ package body Regexp is
    function Compile_Anchored
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
    begin
-      return Compile_Wrapped ("^(?:", Pattern, ")$", False, Source_Anchored, Max_Pattern_Length, Max_States);
+      return Compile_Wrapped
+        ("^(?:", Pattern, ")$", False, Source_Anchored,
+         Max_Pattern_Length, Max_States, Character_Mode);
    end Compile_Anchored;
 
    function Compile_Whole_Word
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
    begin
-      return Compile_Wrapped ("\b(?:", Pattern, ")\b", False, Source_Whole_Word, Max_Pattern_Length, Max_States);
+      return Compile_Wrapped
+        ("\b(?:", Pattern, ")\b", False, Source_Whole_Word,
+         Max_Pattern_Length, Max_States, Character_Mode);
    end Compile_Whole_Word;
 
    function Compile_Literal_Anchored
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
    begin
-      return Compile_Wrapped ("^(?:", Pattern, ")$", True, Source_Literal_Anchored, Max_Pattern_Length, Max_States);
+      return Compile_Wrapped
+        ("^(?:", Pattern, ")$", True, Source_Literal_Anchored,
+         Max_Pattern_Length, Max_States, Character_Mode);
    end Compile_Literal_Anchored;
 
    function Compile_Literal_Whole_Word
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
    begin
-      return Compile_Wrapped ("\b(?:", Pattern, ")\b", True, Source_Literal_Whole_Word, Max_Pattern_Length, Max_States);
+      return Compile_Wrapped
+        ("\b(?:", Pattern, ")\b", True, Source_Literal_Whole_Word,
+         Max_Pattern_Length, Max_States, Character_Mode);
    end Compile_Literal_Whole_Word;
 
    function Compile_Line
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
    begin
-      return Compile_Wrapped ("(?m:^(?:", Pattern, ")$)", False, Source_Line, Max_Pattern_Length, Max_States);
+      return Compile_Wrapped
+        ("(?m:^(?:", Pattern, ")$)", False, Source_Line,
+         Max_Pattern_Length, Max_States, Character_Mode);
    end Compile_Line;
 
    function Compile_Literal_Line
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
    is
    begin
-      return Compile_Wrapped ("(?m:^(?:", Pattern, ")$)", True, Source_Literal_Line, Max_Pattern_Length, Max_States);
+      return Compile_Wrapped
+        ("(?m:^(?:", Pattern, ")$)", True, Source_Literal_Line,
+         Max_Pattern_Length, Max_States, Character_Mode);
    end Compile_Literal_Line;
 
    function Supports_Syntax (Feature : Syntax_Feature) return Boolean is
@@ -4036,12 +4289,12 @@ package body Regexp is
                            end if;
 
                         when Node_Word_Boundary =>
-                           if Word_Boundary_Passes (Text, Position, Options) then
+                           if Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                               Enqueue (Node.Out_1);
                            end if;
 
                         when Node_Not_Word_Boundary =>
-                           if not Word_Boundary_Passes (Text, Position, Options) then
+                           if not Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                               Enqueue (Node.Out_1);
                            end if;
 
@@ -4130,18 +4383,15 @@ package body Regexp is
 
                   case Node.Kind is
                      when Node_Char =>
-                        if Equal_Chars
-                            (Node.Ch, Text (Positive (Pos)), Effective_Case_Sensitive (Node, Options))
+                        if Char_Matches
+                            (Expression, Node, Text, Positive (Pos), Effective_Case_Sensitive (Node, Options))
                         then
                            Add_Assertion_State
                              (Next, Node.Out_1, Pos + Step_Width (Expression, Text, Positive (Pos)));
                         end if;
 
                      when Node_Any =>
-                        if Effective_Dot_Matches_Newline (Node, Options)
-                          or else
-                            (Text (Positive (Pos)) /= Character'Val (10)
-                             and then Text (Positive (Pos)) /= Character'Val (13))
+                        if Any_Matches (Expression, Node, Text, Positive (Pos), Options)
                         then
                            Add_Assertion_State
                              (Next, Node.Out_1, Pos + Step_Width (Expression, Text, Positive (Pos)));
@@ -4293,12 +4543,12 @@ package body Regexp is
                            end if;
 
                         when Node_Word_Boundary =>
-                           if Word_Boundary_Passes (Text, Position, Options) then
+                           if Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                               Enqueue (Node.Out_1);
                            end if;
 
                         when Node_Not_Word_Boundary =>
-                           if not Word_Boundary_Passes (Text, Position, Options) then
+                           if not Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                               Enqueue (Node.Out_1);
                            end if;
 
@@ -4385,18 +4635,15 @@ package body Regexp is
 
                   case Node.Kind is
                      when Node_Char =>
-                        if Equal_Chars
-                            (Node.Ch, Text (Positive (Pos)), Effective_Case_Sensitive (Node, Options))
+                        if Char_Matches
+                            (Expression, Node, Text, Positive (Pos), Effective_Case_Sensitive (Node, Options))
                         then
                            Add_Atomic_State
                              (Next, Node.Out_1, Pos + Step_Width (Expression, Text, Positive (Pos)));
                         end if;
 
                      when Node_Any =>
-                        if Effective_Dot_Matches_Newline (Node, Options)
-                          or else
-                            (Text (Positive (Pos)) /= Character'Val (10)
-                             and then Text (Positive (Pos)) /= Character'Val (13))
+                        if Any_Matches (Expression, Node, Text, Positive (Pos), Options)
                         then
                            Add_Atomic_State
                              (Next, Node.Out_1, Pos + Step_Width (Expression, Text, Positive (Pos)));
@@ -4510,12 +4757,12 @@ package body Regexp is
                         end if;
 
                      when Node_Word_Boundary =>
-                        if Word_Boundary_Passes (Text, Position, Options) then
+                        if Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                            Enqueue (Node.Out_1);
                         end if;
 
                      when Node_Not_Word_Boundary =>
-                        if not Word_Boundary_Passes (Text, Position, Options) then
+                        if not Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                            Enqueue (Node.Out_1);
                         end if;
 
@@ -4615,7 +4862,9 @@ package body Regexp is
       Left_Ok := True;
       if First > Nat (Text'First) and then First > Positive'First then
          if First - 1 <= Nat (Text'Last) then
-            Left_Ok := not Is_Word (Text (Positive (First - 1)), Options.Character_Mode);
+            Left_Ok :=
+              not (Options.Character_Mode = UTF_8_Mode and then Invalid_UTF8_Before (Text, First))
+              and then not Is_Word_Before (Text, First, Options.Character_Mode);
          end if;
       end if;
 
@@ -4632,7 +4881,9 @@ package body Regexp is
         and then Next_Pos <= Nat (Text'Last)
         and then Next_Pos >= Positive'First
       then
-         Right_Ok := not Is_Word (Text (Positive (Next_Pos)), Options.Character_Mode);
+         Right_Ok :=
+           not (Options.Character_Mode = UTF_8_Mode and then Invalid_UTF8_At (Text, Next_Pos))
+           and then not Is_Word_At (Text, Next_Pos, Options.Character_Mode);
       end if;
       return Left_Ok and then Right_Ok;
    end Whole_Word_Passes;
@@ -4673,6 +4924,13 @@ package body Regexp is
       Last_R     : Natural;
       Source     : Natural;
       Target     : Natural := Pos;
+      Source_Last : Natural;
+      Source_CP   : Code_Point;
+      Target_CP   : Code_Point;
+      Source_Len  : Positive;
+      Target_Len  : Positive;
+      Source_Valid : Boolean;
+      Target_Valid : Boolean;
    begin
       Matched := False;
       Next_Pos := Pos;
@@ -4691,16 +4949,36 @@ package body Regexp is
       end if;
 
       Source := Nat (Text'First) + First - 1;
-      while Source <= Nat (Text'First) + Last_R - 1 loop
+      Source_Last := Nat (Text'First) + Last_R - 1;
+      while Source <= Source_Last loop
          pragma Loop_Variant (Increases => Source);
-         if Target > Nat (Text'Last)
-           or else not Equal_Chars
-             (Text (Positive (Source)), Text (Positive (Target)), Effective_Case_Sensitive (Node, Options))
-         then
+         if Target > Nat (Text'Last) then
             return;
          end if;
-         Source := Source + 1;
-         Target := Target + 1;
+
+         if Node.Character_Mode = UTF_8_Mode then
+            Decode_Utf8 (Text, Positive (Source), Source_CP, Source_Len, Source_Valid);
+            Decode_Utf8 (Text, Positive (Target), Target_CP, Target_Len, Target_Valid);
+            if not Source_Valid
+              or else not Target_Valid
+              or else Source + Source_Len - 1 > Source_Last
+              or else not Equal_Code_Points
+                (Source_CP, Target_CP, Effective_Case_Sensitive (Node, Options))
+            then
+               return;
+            end if;
+            Source := Source + Source_Len;
+            Target := Target + Target_Len;
+         else
+            if not Equal_Chars
+              (Text (Positive (Source)), Text (Positive (Target)),
+               Effective_Case_Sensitive (Node, Options))
+            then
+               return;
+            end if;
+            Source := Source + 1;
+            Target := Target + 1;
+         end if;
       end loop;
 
       Matched := True;
@@ -4826,12 +5104,12 @@ package body Regexp is
                         end if;
 
                      when Node_Word_Boundary =>
-                        if Word_Boundary_Passes (Text, Position, Options) then
+                        if Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                            Enqueue (Node.Out_1, Current_Captures);
                         end if;
 
                      when Node_Not_Word_Boundary =>
-                        if not Word_Boundary_Passes (Text, Position, Options) then
+                        if not Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                            Enqueue (Node.Out_1, Current_Captures);
                         end if;
 
@@ -5033,8 +5311,8 @@ package body Regexp is
 
                case Node.Kind is
                   when Node_Char =>
-                     if Equal_Chars
-                         (Node.Ch, Text (Positive (Pos)), Effective_Case_Sensitive (Node, Options))
+                     if Char_Matches
+                         (Expression, Node, Text, Positive (Pos), Effective_Case_Sensitive (Node, Options))
                      then
                         Add_Capture_State
                           (Expression, Next, Node.Out_1,
@@ -5043,10 +5321,7 @@ package body Regexp is
                      end if;
 
                   when Node_Any =>
-                     if Effective_Dot_Matches_Newline (Node, Options)
-                       or else
-                         (Text (Positive (Pos)) /= Character'Val (10)
-                          and then Text (Positive (Pos)) /= Character'Val (13))
+                     if Any_Matches (Expression, Node, Text, Positive (Pos), Options)
                      then
                         Add_Capture_State
                           (Expression, Next, Node.Out_1,
@@ -5238,12 +5513,12 @@ package body Regexp is
                   end if;
 
                when Node_Word_Boundary =>
-                  if Word_Boundary_Passes (Text, Position, Options) then
+                  if Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                      Explore (Node.Out_1, Position, Depth + 1);
                   end if;
 
                when Node_Not_Word_Boundary =>
-                  if not Word_Boundary_Passes (Text, Position, Options) then
+                  if not Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                      Explore (Node.Out_1, Position, Depth + 1);
                   end if;
 
@@ -5279,27 +5554,23 @@ package body Regexp is
 
                when Node_Char =>
                   if Position <= Nat (Text'Last)
-                    and then Equal_Chars
-                      (Node.Ch, Text (Positive (Position)),
+                    and then Char_Matches
+                      (Expression, Node, Text, Positive (Position),
                        Effective_Case_Sensitive (Node, Options))
                   then
                      Explore
                        (Node.Out_1,
-                        Position + Step_Width (Expression, Text, Positive (Position)),
+                        Position + Node_Step_Width (Node, Text, Positive (Position)),
                         Depth + 1);
                   end if;
 
                when Node_Any =>
                   if Position <= Nat (Text'Last)
-                    and then
-                      (Effective_Dot_Matches_Newline (Node, Options)
-                       or else
-                         (Text (Positive (Position)) /= Character'Val (10)
-                          and then Text (Positive (Position)) /= Character'Val (13)))
+                    and then Any_Matches (Expression, Node, Text, Positive (Position), Options)
                   then
                      Explore
                        (Node.Out_1,
-                        Position + Step_Width (Expression, Text, Positive (Position)),
+                        Position + Node_Step_Width (Node, Text, Positive (Position)),
                         Depth + 1);
                   end if;
 
@@ -5311,7 +5582,7 @@ package body Regexp is
                   then
                      Explore
                        (Node.Out_1,
-                        Position + Step_Width (Expression, Text, Positive (Position)),
+                        Position + Node_Step_Width (Node, Text, Positive (Position)),
                         Depth + 1);
                   end if;
 
@@ -5470,12 +5741,12 @@ package body Regexp is
                end if;
 
             when Node_Word_Boundary =>
-               if Word_Boundary_Passes (Text, Position, Options) then
+               if Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                   Explore (Node.Out_1, Position);
                end if;
 
             when Node_Not_Word_Boundary =>
-               if not Word_Boundary_Passes (Text, Position, Options) then
+               if not Word_Boundary_Passes (Text, Position, Node.Character_Mode) then
                   Explore (Node.Out_1, Position);
                end if;
 
@@ -5516,19 +5787,15 @@ package body Regexp is
 
             when Node_Char =>
                if Position <= Nat (Text'Last)
-                 and then Equal_Chars
-                   (Node.Ch, Text (Positive (Position)), Effective_Case_Sensitive (Node, Options))
+                 and then Char_Matches
+                   (Expression, Node, Text, Positive (Position), Effective_Case_Sensitive (Node, Options))
                then
                   Explore (Node.Out_1, Position + Step_Width (Expression, Text, Positive (Position)));
                end if;
 
             when Node_Any =>
                if Position <= Nat (Text'Last)
-                 and then
-                   (Effective_Dot_Matches_Newline (Node, Options)
-                    or else
-                      (Text (Positive (Position)) /= Character'Val (10)
-                       and then Text (Positive (Position)) /= Character'Val (13)))
+                 and then Any_Matches (Expression, Node, Text, Positive (Position), Options)
                then
                   Explore (Node.Out_1, Position + Step_Width (Expression, Text, Positive (Position)));
                end if;
@@ -5605,7 +5872,7 @@ package body Regexp is
          return;
       end if;
 
-      if Expression.Has_Backreferences then
+      if Expression.Has_Backreferences or else Expression.Has_Mixed_Character_Modes then
          --  A backreference consumes what an earlier group captured on the
          --  same path, which only a backtracking walk can represent.
          Run_From_Backtracking
@@ -5684,17 +5951,14 @@ package body Regexp is
 
                case Node.Kind is
                   when Node_Char =>
-                     if Equal_Chars
-                         (Node.Ch, Text (Positive (Pos)), Effective_Case_Sensitive (Node, Options))
+                     if Char_Matches
+                         (Expression, Node, Text, Positive (Pos), Effective_Case_Sensitive (Node, Options))
                      then
                         Add_State (Expression, Next, Node.Out_1, Pos + W, Text, Options, Steps, Step_Limited);
                      end if;
 
                   when Node_Any =>
-                     if Effective_Dot_Matches_Newline (Node, Options)
-                       or else
-                         (Text (Positive (Pos)) /= Character'Val (10)
-                          and then Text (Positive (Pos)) /= Character'Val (13))
+                     if Any_Matches (Expression, Node, Text, Positive (Pos), Options)
                      then
                         Add_State (Expression, Next, Node.Out_1, Pos + W, Text, Options, Steps, Step_Limited);
                      end if;
@@ -5775,7 +6039,6 @@ package body Regexp is
       Total_Steps : Natural := 0;
       Remaining   : Natural;
       Run_Options : Match_Options := Options;
-      UTF_8        : UTF_8_Validation_Result;
 
       --  The state sets for the walk below, initialised once for the whole
       --  search rather than at every starting position it tries.
@@ -5784,13 +6047,6 @@ package body Regexp is
    begin
       if not Expression.Valid then
          return (Status => Invalid_Regexp, others => <>);
-      end if;
-
-      if Options.Character_Mode = UTF_8_Mode then
-         UTF_8 := Validate_UTF_8 (Text);
-         if not UTF_8.Valid then
-            return (Status => No_Match, others => <>);
-         end if;
       end if;
 
       if From > Text'Length + 1 then
@@ -5827,7 +6083,11 @@ package body Regexp is
          end if;
 
          exit when Start > Nat (Text'Last);
-         Start := Start + 1;
+         if Expression.Compiled_Mode = UTF_8_Mode then
+            Start := Start + Step_Width (Expression, Text, Start);
+         else
+            Start := Start + 1;
+         end if;
       end loop;
 
       return (Status => No_Match, Steps_Used => Total_Steps, others => <>);
@@ -5864,6 +6124,15 @@ package body Regexp is
          return True;
       end Prefix_At;
    begin
+      --  Required_Prefix is byte-oriented. Unicode simple-fold equivalents can
+      --  have different UTF-8 widths (for example K and U+212A), so the byte
+      --  prefilter cannot reject candidates safely in UTF-8 mode.
+      if Expression.Compiled_Mode = UTF_8_Mode
+        or else Expression.Has_Mixed_Character_Modes
+      then
+         return Find_From (Expression, Text, From, Options);
+      end if;
+
       Required_Prefix (Expression, Prefix, Last, Status);
       if Status /= Copy_Ok or else Last = 0 or else From > Text'Length then
          return Find_From (Expression, Text, From, Options);
@@ -5932,7 +6201,6 @@ package body Regexp is
       Total_Steps    : Natural := 0;
       Remaining      : Natural;
       Run_Options    : Match_Options := Options;
-      UTF_8           : UTF_8_Validation_Result;
 
       --  The thread arrays for the walk below, initialised once for the whole
       --  search rather than at every starting position it tries. They are
@@ -5947,14 +6215,6 @@ package body Regexp is
       if not Expression.Valid then
          Found := (Status => Invalid_Regexp, others => <>);
          return;
-      end if;
-
-      if Options.Character_Mode = UTF_8_Mode then
-         UTF_8 := Validate_UTF_8 (Text);
-         if not UTF_8.Valid then
-            Found := (Status => No_Match, others => <>);
-            return;
-         end if;
       end if;
 
       Count := Natural'Min (Expression.Capture_Count, Captures'Length);
@@ -5987,7 +6247,7 @@ package body Regexp is
          if Expression.Has_Atomic then
             Found := Run_From_Atomic (Expression, Text, Start, False, Run_Options);
             Local_Captures := [others => <>];
-         elsif Expression.Has_Backreferences then
+         elsif Expression.Has_Backreferences or else Expression.Has_Mixed_Character_Modes then
             Run_From_Backtracking
               (Expression, Text, Start, False, Run_Options, Found, Local_Captures);
          else
@@ -6014,7 +6274,11 @@ package body Regexp is
          end if;
 
          exit when Start > Nat (Text'Last);
-         Start := Start + 1;
+         if Expression.Compiled_Mode = UTF_8_Mode then
+            Start := Start + Step_Width (Expression, Text, Start);
+         else
+            Start := Start + 1;
+         end if;
       end loop;
 
       Found := (Status => No_Match, Steps_Used => Total_Steps, others => <>);
@@ -6203,7 +6467,7 @@ package body Regexp is
                if Found.Last < Found.First then
                   Segment_First := Found.First;
                   exit when Found.First >= Text'Length + 1;
-                  Next_From := Found.First + 1;
+                  Next_From := Next_Input_Offset (Expression, Text, Found.First);
                else
                   Segment_First := Found.Last + 1;
                   exit when Found.Last >= Text'Length;
@@ -6493,11 +6757,11 @@ package body Regexp is
                Count := Count + 1;
 
                if Found.Last < Found.First then
-                  if Found.First = Positive'Last then
+                  if Found.First > Text'Length then
                      Status := Find_All_Ok;
                      return;
                   end if;
-                  Next_From := Found.First + 1;
+                  Next_From := Next_Input_Offset (Expression, Text, Found.First);
                elsif Found.Last = Natural'Last then
                   Status := Find_All_Ok;
                   return;
@@ -6577,11 +6841,11 @@ package body Regexp is
                Count := Count + 1;
 
                if Found.Last < Found.First then
-                  if Found.First = Positive'Last then
+                  if Found.First > Text'Length then
                      Status := Find_All_Ok;
                      return;
                   end if;
-                  Next_From := Found.First + 1;
+                  Next_From := Next_Input_Offset (Expression, Text, Found.First);
                elsif Found.Last = Natural'Last then
                   Status := Find_All_Ok;
                   return;
@@ -6674,11 +6938,11 @@ package body Regexp is
                end loop;
                Count := Count + 1;
 
-               if Found.First = Positive'Last then
+               if Found.First > Text'Length then
                   Status := Find_All_Ok;
                   return;
                end if;
-               Next_From := Found.First + 1;
+               Next_From := Next_Input_Offset (Expression, Text, Found.First);
 
             when No_Match =>
                Status := (if Count = 0 then No_Matches else Find_All_Ok);
@@ -6751,11 +7015,11 @@ package body Regexp is
                Matches (Matches'First + Count) := Found;
                Count := Count + 1;
 
-               if Found.First = Positive'Last then
+               if Found.First > Text'Length then
                   Status := Find_All_Ok;
                   return;
                end if;
-               Next_From := Found.First + 1;
+               Next_From := Next_Input_Offset (Expression, Text, Found.First);
 
             when No_Match =>
                Status := (if Count = 0 then No_Matches else Find_All_Ok);
@@ -7091,10 +7355,10 @@ package body Regexp is
       case Found.Status is
          when Match_Ok =>
             if Found.Last < Found.First then
-               if Found.First = Positive'Last then
+               if Found.First > Text'Length then
                   Cursor.Done := True;
                else
-                  Cursor.From := Found.First + 1;
+                  Cursor.From := Next_Input_Offset (Cursor.Expression, Text, Found.First);
                end if;
             elsif Found.Last = Natural'Last then
                Cursor.Done := True;
@@ -7127,10 +7391,10 @@ package body Regexp is
       case Found.Status is
          when Match_Ok =>
             if Found.Last < Found.First then
-               if Found.First = Positive'Last then
+               if Found.First > Text'Length then
                   Cursor.Done := True;
                else
-                  Cursor.From := Found.First + 1;
+                  Cursor.From := Next_Input_Offset (Cursor.Expression, Text, Found.First);
                end if;
             elsif Found.Last = Natural'Last then
                Cursor.Done := True;
@@ -8196,7 +8460,9 @@ package body Regexp is
                                            | Node_Capture_End,
             Negated_Class =>
               Expression.States (I).Kind = Node_Class and then Expression.States (I).Class.Negated,
-            Has_Scoped_Options => Expression.States (I).Modes /= (others => Option_Inherit));
+            Has_Scoped_Options =>
+              Expression.States (I).Modes /= (others => Option_Inherit)
+              or else Expression.States (I).Character_Mode /= Expression.Compiled_Mode);
       end loop;
    end Explain_Nodes;
 
@@ -9259,10 +9525,10 @@ package body Regexp is
 
                if Found.Last < Found.First then
                   Segment_First := Found.First;
-                  if Found.First = Positive'Last then
+                  if Found.First > Text'Length then
                      exit;
                   end if;
-                  Next_From := Found.First + 1;
+                  Next_From := Next_Input_Offset (Expression, Text, Found.First);
                else
                   Segment_First := Found.Last + 1;
                   if Found.Last = Natural'Last then
@@ -9353,10 +9619,10 @@ package body Regexp is
 
                if Found.Last < Found.First then
                   Segment_First := Found.First;
-                  if Found.First = Positive'Last then
+                  if Found.First > Text'Length then
                      exit;
                   end if;
-                  Next_From := Found.First + 1;
+                  Next_From := Next_Input_Offset (Expression, Text, Found.First);
                else
                   Segment_First := Found.Last + 1;
                   if Found.Last = Natural'Last then

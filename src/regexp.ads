@@ -5,7 +5,10 @@ package Regexp is
    --  Compiled regular expression.
    --
    --  Values are produced by Compile. A default-initialized value is invalid and
-   --  matching functions return Invalid_Regexp for it.
+   --  matching functions return Invalid_Regexp for it. A compiled value is
+   --  immutable: matching and inspection operations only read it, so one value
+   --  may be shared by tasks for concurrent matching. Each task must keep its
+   --  mutable cursors and caller-supplied result buffers separate.
    type Regexp is private;
 
    --  Result status returned by Compile.
@@ -179,22 +182,32 @@ package Regexp is
      (ASCII_Mode,
       --  Existing byte-oriented ASCII behavior.
       UTF_8_Mode);
-      --  Validate UTF-8 input and treat non-ASCII UTF-8 bytes as word bytes.
+      --  Decode valid UTF-8 code points. Invalid bytes are nonmatching barriers.
+
+   function Contains_Uppercase
+     (Text : String;
+      Mode : Character_Mode_Type := UTF_8_Mode)
+      return Boolean;
+   --  Return whether Text contains a character with the Unicode Uppercase
+   --  property. ASCII_Mode examines ASCII letters only. UTF_8_Mode uses the
+   --  Unicode version bundled with this library and treats malformed bytes as
+   --  individual non-uppercase input units.
 
    --  Options controlling matching behavior.
    type Match_Options is record
       Case_Sensitive : Boolean := False;
-      --  When False, ASCII letters are matched case-insensitively.
+      --  When False, letters are matched with Unicode simple case folding in
+      --  UTF_8_Mode and ASCII case folding in ASCII_Mode.
       Whole_Word     : Boolean := False;
       --  When True, successful matches must be bounded by non-word characters
-      --  or text boundaries.
+      --  or text boundaries. UTF_8_Mode uses the Unicode Perl_Word property.
       Dot_Matches_Newline : Boolean := False;
       --  When True, '.' also matches LF and CR.
       Multiline_Anchors   : Boolean := False;
       --  When True, '^' and '$' match after and before line breaks.
       Character_Mode      : Character_Mode_Type := ASCII_Mode;
       --  Character interpretation mode. UTF_8_Mode preserves byte offsets.
-      Max_Steps      : Natural := 50_000;
+      Max_Steps      : Natural := 1_000_000;
       --  Maximum number of matching steps before reporting Match_Limit_Exceeded.
       Abort_Callback : Match_Abort_Callback := null;
       --  Optional user callback that returns True to request cancellation.
@@ -751,13 +764,13 @@ package Regexp is
       Benchmark_Line_Comment);
 
    --  Default maximum pattern length accepted by Compile.
-   Default_Max_Pattern_Length : constant Positive := 256;
+   Default_Max_Pattern_Length : constant Positive := 1_024;
    --  Default maximum number of NFA states accepted by Compile.
-   Default_Max_States         : constant Positive := 512;
+   Default_Max_States         : constant Positive := 2_048;
    --  Default maximum number of matching steps.
-   Default_Max_Steps          : constant Positive := 50_000;
+   Default_Max_Steps          : constant Positive := 1_000_000;
    --  Internal bytes retained by Stream_Cursor for cross-chunk matching.
-   Default_Stream_Buffer_Length : constant Positive := 4_096;
+   Default_Stream_Buffer_Length : constant Positive := 16_384;
    --  Maximum numbered capture groups retained by capture-aware APIs.
    Max_Captures : constant Positive := 16;
    --  Maximum length of a named capture.
@@ -789,7 +802,7 @@ package Regexp is
    Dot_All_Options : constant Match_Options := (Dot_Matches_Newline => True, others => <>);
    --  Default options with dot matching LF and CR.
    UTF_8_Options : constant Match_Options := (Character_Mode => UTF_8_Mode, others => <>);
-   --  Default options with UTF-8 validation and UTF-8 word-byte boundaries.
+   --  Default options with UTF-8 decoding and Unicode word boundaries.
 
    Literal_Search_Policy : constant Pattern_Policy :=
      (Allow_Captures          => False,
@@ -913,7 +926,8 @@ package Regexp is
    --  fixed-width lookbehind assertions with (?<=...) and (?<!...), greedy and
    --  lazy quantifiers, possessive quantifiers, bounded repeats, atomic groups
    --  with (?>...), scoped inline option groups such as (?i:...), (?-i:...),
-   --  (?m:...), and (?s:...), and the \d, \D, \w, \W, \s, \S, \b, and \B
+   --  (?m:...), (?s:...), (?u:...), and (?-u:...), and the
+   --  \d, \D, \w, \W, \s, \S, \b, and \B
    --  escapes. Backreferences with \1 through \9 and \k<name> can refer to
    --  earlier captures. Captures inside lookaround assertions are
    --  assertion-local and are not exported by capture-aware APIs.
@@ -941,7 +955,8 @@ package Regexp is
    function Compile_Literal
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Pattern'Last < Positive'Last;
 
@@ -961,7 +976,8 @@ package Regexp is
      (Text               : String;
       Literals           : Text_Range_Array;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Text'Last < Positive'Last;
 
@@ -979,7 +995,8 @@ package Regexp is
      (Text               : String;
       Literals           : Text_Range_Array;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Text'Last < Positive'Last;
 
@@ -992,7 +1009,8 @@ package Regexp is
    function Compile_Anchored
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Pattern'Last < Positive'Last;
 
@@ -1005,7 +1023,8 @@ package Regexp is
    function Compile_Whole_Word
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Pattern'Last < Positive'Last;
 
@@ -1018,7 +1037,8 @@ package Regexp is
    function Compile_Literal_Anchored
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Pattern'Last < Positive'Last;
 
@@ -1031,7 +1051,8 @@ package Regexp is
    function Compile_Literal_Whole_Word
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Pattern'Last < Positive'Last;
 
@@ -1044,7 +1065,8 @@ package Regexp is
    function Compile_Line
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Pattern'Last < Positive'Last;
 
@@ -1057,7 +1079,8 @@ package Regexp is
    function Compile_Literal_Line
      (Pattern            : String;
       Max_Pattern_Length : Positive := Default_Max_Pattern_Length;
-      Max_States         : Positive := Default_Max_States)
+      Max_States         : Positive := Default_Max_States;
+      Character_Mode     : Character_Mode_Type := ASCII_Mode)
       return Compile_Result
       with Pre => Pattern'Last < Positive'Last;
 
@@ -2337,13 +2360,16 @@ package Regexp is
       return Find_All_Line_Summary_Result
       with Pre => Text'Last < Positive'Last;
 
-   --  Cursor for incremental non-overlapping matching.
+   --  Cursor for incremental non-overlapping matching. A cursor is mutable and
+   --  must be owned by one task at a time.
    type Match_Cursor is private;
 
-   --  Cursor for bounded chunked stream matching.
+   --  Cursor for bounded chunked stream matching. A cursor is mutable and must
+   --  be owned by one task at a time.
    type Stream_Cursor is private;
 
-   --  Cursor for bounded chunked tokenization.
+   --  Cursor for bounded chunked tokenization. A cursor is mutable and must be
+   --  owned by one task at a time.
    type Token_Stream_Cursor is private;
 
    --  Initialize Cursor for incremental matching of Expression.
@@ -3020,44 +3046,47 @@ private
    subtype State_Count_Type is Natural range 0 .. Default_Max_States;
    No_State : constant State_Index := 0;
 
-   type Character_Set is array (Character) of Boolean;
-
    Max_Code_Point : constant := 16#10FFFF#;
    type Code_Point is range 0 .. Max_Code_Point;
-   type Code_Interval is record
-      Lo : Code_Point := 0;
-      Hi : Code_Point := 0;
+
+   type Class_Token_Kind is
+     (Class_Range,
+      Class_Property,
+      Class_Union,
+      Class_Intersection,
+      Class_Subtraction,
+      Class_Not);
+
+   type Class_Token is record
+      Kind     : Class_Token_Kind := Class_Range;
+      Lo       : Code_Point := 0;
+      Hi       : Code_Point := 0;
+      Property : Natural := 0;
    end record;
 
-   --  A class's members above U+00FF are held as code-point intervals. The
-   --  compile-time class carries up to Max_Class_Intervals of them inline; only
-   --  the few transient class temporaries in Parse_Class exist at once, so this
-   --  costs stack, not the 512-state array. An emitted Node_Class state instead
-   --  references a shared per-Regexp pool (see Class_Pool below), keeping State
-   --  small -- codepoints <= 255 stay in the byte-set Members either way.
-   Max_Class_Intervals : constant := 32;
-   subtype Class_Interval_Count is Natural range 0 .. Max_Class_Intervals;
-   type Class_Interval_Array is
-     array (Positive range 1 .. Max_Class_Intervals) of Code_Interval;
+   --  Character classes are compiled to a bounded postfix set expression.
+   --  Property leaves refer to the immutable Unicode 16.0 database rather
+   --  than copying thousands of intervals into every compiled expression.
+   Max_Class_Tokens : constant := Default_Max_Pattern_Length * 2 + 4;
+   subtype Class_Token_Count is Natural range 0 .. Max_Class_Tokens;
+   type Class_Token_Array is array (Positive range 1 .. Max_Class_Tokens) of Class_Token;
 
    type Character_Class is record
-      Negated   : Boolean := False;
-      Members   : Character_Set := [others => False];
-      Hi_Count  : Class_Interval_Count := 0;
-      Hi_Ranges : Class_Interval_Array := [others => (others => 0)];
+      Negated : Boolean := False;
+      Count   : Class_Token_Count := 0;
+      Tokens  : Class_Token_Array := [others => (others => <>)];
+      Overflowed : Boolean := False;
    end record;
 
-   Max_Class_Pool : constant := 256;
+   Max_Class_Pool : constant := Max_Class_Tokens * 2;
    subtype Class_Pool_Count is Natural range 0 .. Max_Class_Pool;
-   type Class_Pool_Array is array (Positive range 1 .. Max_Class_Pool) of Code_Interval;
+   type Class_Pool_Array is array (Positive range 1 .. Max_Class_Pool) of Class_Token;
 
-   --  The compact class stored in a State: the byte-set plus a (First, Count)
-   --  slice into the owning Regexp's Class_Pool for the > U+00FF intervals.
+   --  A state retains a slice of the owning expression's postfix token pool.
    type Stored_Class is record
       Negated  : Boolean := False;
-      Members  : Character_Set := [others => False];
-      Hi_First : Class_Pool_Count := 0;   --  1-based start in Class_Pool; 0 = none
-      Hi_Count : Class_Pool_Count := 0;
+      First    : Class_Pool_Count := 0;
+      Count    : Class_Pool_Count := 0;
    end record;
 
    type Option_Mode is (Option_Inherit, Option_Off, Option_On);
@@ -3074,6 +3103,7 @@ private
       Ch    : Character := Character'Val (0);
       Class : Stored_Class;
       Capture : Natural := 0;
+      Character_Mode : Character_Mode_Type := ASCII_Mode;
       Modes : Scoped_Options := (others => Option_Inherit);
       Out_1 : State_Index := No_State;
       Out_2 : State_Index := No_State;
@@ -3099,9 +3129,10 @@ private
       Source_Kind : Pattern_Source_Kind := Source_Unknown;
       Source_Length : Natural := 0;
       Source_Pattern : Source_Pattern_Buffer := [others => Character'Val (0)];
-      Class_Pool  : Class_Pool_Array := [others => (others => 0)];
+      Class_Pool  : Class_Pool_Array := [others => (others => <>)];
       Class_Pool_Used : Class_Pool_Count := 0;
       Compiled_Mode : Character_Mode_Type := ASCII_Mode;
+      Has_Mixed_Character_Modes : Boolean := False;
       States      : State_Array (1 .. Default_Max_States);
    end record;
 

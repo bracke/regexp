@@ -138,7 +138,7 @@ package body Regexp_Tests.Compile_Tests is
       end;
 
       declare
-         Result : constant Compile_Result := Compile ("a{999}");
+         Result : constant Compile_Result := Compile ("a{2049}");
       begin
          Assert (Result.Status = Too_Many_States, "large repeat too many states status");
       end;

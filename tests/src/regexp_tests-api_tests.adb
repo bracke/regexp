@@ -12,10 +12,10 @@ package body Regexp_Tests.Api_Tests is
       pragma Unreferenced (T);
       Invalid : Regexp.Regexp;
    begin
-      Check_Limit (Default_Max_Pattern_Length, 256, "default max pattern length");
-      Check_Limit (Default_Max_States, 512, "default max states");
-      Check_Limit (Default_Max_Steps, 50_000, "default max steps");
-      Check_Limit (Default_Stream_Buffer_Length, 4_096, "default stream buffer length");
+      Check_Limit (Default_Max_Pattern_Length, 1_024, "default max pattern length");
+      Check_Limit (Default_Max_States, 2_048, "default max states");
+      Check_Limit (Default_Max_Steps, 1_000_000, "default max steps");
+      Check_Limit (Default_Stream_Buffer_Length, 16_384, "default stream buffer length");
       Check_Limit (Max_Captures, 16, "max captures");
       Check_Limit (Max_Capture_Name_Length, 32, "max capture name length");
       Assert (Regexp.Compile ("alias").Status = Regexp.Compile_Ok, "ada_regexp alias");
