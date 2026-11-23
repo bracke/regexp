@@ -8,6 +8,37 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Hot matching workspaces scale with the compiled expression.** Epsilon-closure expansion now uses the actual state
+  count instead of initializing the 2,048-state ceiling for every input unit, active-state lists skip inactive NFA
+  slots, and each UTF-8 input position is decoded once. Simple range-union classes bypass the postfix evaluator, whose
+  stack slots are overwritten without a redundant clear. Callers can combine `Required_Prefix` with `Find_From` to
+  position bounded matching at a prefiltered candidate without changing byte-offset semantics. Deterministic
+  consuming chains ending in a greedy one-or-more node use a direct bounded executor and expose their classification
+  to streaming prefilters. Cancellation callbacks are polled immediately and then every 64 state transitions,
+  retaining bounded cancellation latency without an indirect call on every transition. Absolute and non-multiline
+  line anchors stop the search after their sole valid start position. Deterministic identical terminal bounded
+  repeats use a single-pass run scanner instead of restarting their NFA at every byte, with a direct ASCII-range path
+  and an x86-64 SSE2 range scanner (plus a portable scalar body) that preserve UTF-8 byte offsets, greedy/lazy
+  selection, execution limits, and cancellation. The immutable shape API exposes exact case-sensitive ASCII terminal
+  ranges so streaming adapters can share this proof without parsing patterns. Anchored expressions comprising a
+  deterministic zero-or-more atom followed by a consuming chain use
+  a direct executor with equivalent greedy, lazy, multiline, whole-word, and bounded-execution behavior. Structural
+  queries expose terminal-run overlap, record-terminator exclusion, and anchored-star classification to bounded raw
+  stream adapters. Mandatory-literal extraction follows the proven anchored-star suffix instead of stopping at its
+  control split. Deterministic graph classifications are computed once during compilation and stored in the immutable
+  expression instead of being rediscovered for every candidate start and raw input chunk.
+  Specialized deterministic-run searches now return before constructing the general NFA workspaces, avoiding two
+  2,048-state initializations and anchor inspection on every record handled by the direct executor.
+  On x86-64, decimal terminal runs with minimum lengths one through three use an AVX2 executor compiled in an
+  isolated unit. AVX2 availability is detected once when an immutable expression is compiled, then reused safely by
+  concurrent matchers. Unaligned vector loads avoid scalar alignment prefixes on resumed searches, candidate and run
+  lengths are derived directly from one unsigned vector range mask instead of rescanning bytes, and separately
+  instantiated minimum-one, minimum-two, and minimum-three loops remove per-block mode branches. The minimum-three
+  path rejects 64-byte blocks with one combined mask before entering exact run accounting, reducing work on sparse
+  digit input without changing bounded-step results. Processors or
+  operating systems without AVX2 state support retain the existing SSE2 path, and other targets retain the portable
+  scalar body.
+
 - **Unicode and byte character modes can now be scoped and nested.** `(?u:...)`
   selects UTF-8 code-point matching and `(?-u:...)` selects byte matching for
   that group. Mixed-mode expressions use the bounded per-path executor so each
@@ -44,6 +75,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Run_From` became a procedure with an `out` result, because SPARK does not allow a
   function to take `in out` parameters. Flow analysis reports fewer findings than before
   the change (32, from 36); no behaviour changed, and the suite is unaffected.
+
+- **Search cursors now apply conservative literal planning.** Case-sensitive UTF-8
+  cursors use deterministic prefixes, singleton ASCII classes contribute safe prefix
+  bytes, and the new `Required_Literal` query exposes the longest mandatory literal run
+  on a non-branching path. Scoped option and mixed character-mode expressions retain
+  their original matching path, and public step-limit accounting is unchanged.
 
 ### Fixed
 

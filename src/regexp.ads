@@ -1532,6 +1532,44 @@ package Regexp is
    --  @return True when the compiled graph contains only literal characters.
    function Is_Literal (Expression : Regexp) return Boolean;
 
+   --  Test whether Expression is a deterministic consuming chain ending in a
+   --  greedy one-or-more loop and an immediate match state.
+   --
+   --  This shape can be confirmed from a bounded byte window without a
+   --  general NFA search and is useful to streaming prefilters.
+   function Is_Deterministic_Terminal_Plus (Expression : Regexp) return Boolean;
+
+   --  Test whether Expression is one repeated consuming predicate with a
+   --  positive fixed minimum and an unbounded terminal tail.
+   function Is_Deterministic_Terminal_Run (Expression : Regexp) return Boolean;
+
+   --  Return a conservative byte overlap sufficient to preserve a terminal
+   --  run match across adjacent input chunks, or zero for another shape.
+   function Deterministic_Terminal_Run_Overlap (Expression : Regexp) return Natural;
+
+   --  Test whether the consuming predicate of a deterministic terminal run
+   --  cannot consume Value under Options. False is conservative.
+   function Deterministic_Terminal_Run_Excludes
+     (Expression : Regexp;
+      Value      : Character;
+      Options    : Match_Options := (others => <>)) return Boolean;
+
+   --  Describe a deterministic terminal run whose predicate is one
+   --  case-sensitive, non-negated ASCII range. Available is False for every
+   --  other expression shape. This permits callers to add vectorised raw
+   --  input probes without duplicating regexp parsing or classification.
+   procedure Deterministic_ASCII_Terminal_Range
+     (Expression : Regexp;
+      Options    : Match_Options;
+      Minimum    : out Natural;
+      Low        : out Character;
+      High       : out Character;
+      Available  : out Boolean);
+
+   --  Test whether Expression is a start anchor, one deterministic
+   --  zero-or-more consuming predicate, and a deterministic consuming suffix.
+   function Is_Deterministic_Anchored_Star (Expression : Regexp) return Boolean;
+
    --  Test whether Expression uses start or end anchors.
    --
    --  @param Expression Compiled regular expression to inspect.
@@ -1652,6 +1690,16 @@ package Regexp is
    --  @param Status Copy_Ok, Copy_No_Match for invalid expressions, or
    --         Copy_Output_Too_Small.
    procedure Required_Prefix
+     (Expression : Regexp;
+      Output     : out String;
+      Last       : out Natural;
+      Status     : out Copy_Status);
+
+   --  Copy the longest literal run on the expression's mandatory linear
+   --  path. Alternation and other branching constructs end the analysis, so
+   --  the result is conservative: every match must contain the returned
+   --  bytes, while an empty result makes no claim.
+   procedure Required_Literal
      (Expression : Regexp;
       Output     : out String;
       Last       : out Natural;
@@ -3133,6 +3181,19 @@ private
       Class_Pool_Used : Class_Pool_Count := 0;
       Compiled_Mode : Character_Mode_Type := ASCII_Mode;
       Has_Mixed_Character_Modes : Boolean := False;
+      Has_Scoped_Options : Boolean := False;
+      Cached_Terminal_Plus_Tail : State_Index := No_State;
+      Cached_Terminal_Star_Prefix_Tail : State_Index := No_State;
+      Cached_Terminal_Star_Repeat : State_Index := No_State;
+      Cached_Terminal_Run_Minimum : Natural := 0;
+      Cached_Terminal_Run_Repeat : State_Index := No_State;
+      Cached_Terminal_Run_ASCII : Boolean := False;
+      Cached_Terminal_Run_Low : Character := Character'Val (0);
+      Cached_Terminal_Run_High : Character := Character'Val (0);
+      Native_AVX2 : Boolean := False;
+      Cached_Anchored_Star_Anchor : State_Index := No_State;
+      Cached_Anchored_Star_Repeat : State_Index := No_State;
+      Cached_Anchored_Star_Suffix : State_Index := No_State;
       States      : State_Array (1 .. Default_Max_States);
    end record;
 

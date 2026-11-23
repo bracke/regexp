@@ -1,10 +1,17 @@
 with "config/regexp_config.gpr";
 project Regexp is
 
+   Target_Name := Project'Target;
+
    for Library_Name use "Regexp";
    for Library_Version use Project'Library_Name & ".so." & Regexp_Config.Crate_Version;
 
-   for Source_Dirs use ("src/", "config/");
+   case Target_Name is
+      when "x86_64-linux" | "x86_64-darwin" =>
+         for Source_Dirs use ("src/", "src/platform/x86_64", "config/");
+      when others =>
+         for Source_Dirs use ("src/", "src/platform/portable", "config/");
+   end case;
    for Object_Dir use "obj/" & Regexp_Config.Build_Profile;
    for Create_Missing_Dirs use "True";
    for Library_Dir use "lib";
@@ -16,6 +23,14 @@ project Regexp is
 
    package Compiler is
       for Default_Switches ("Ada") use Regexp_Config.Ada_Compiler_Switches  & ("-gnat2022","-gnatyM120","-gnatX", "-gnatwU");
+      case Target_Name is
+         when "x86_64-linux" | "x86_64-darwin" =>
+            for Switches ("regexp_native_search_avx2.adb") use
+              Regexp_Config.Ada_Compiler_Switches
+              & ("-gnat2022", "-gnatyM120", "-gnatX", "-gnatwU", "-mavx2");
+         when others =>
+            null;
+      end case;
    end Compiler;
 
    package Binder is

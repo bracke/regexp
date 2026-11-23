@@ -1,5 +1,6 @@
 with Regexp_Unicode_Case;
 with Regexp_Unicode_Properties;
+with Regexp_Native_Search;
 
 package body Regexp is
    pragma SPARK_Mode (On);
@@ -23,6 +24,9 @@ package body Regexp is
    end record;
 
    type Active_Set is array (Positive range 1 .. Default_Max_States) of Boolean;
+   type Active_List is array (Positive range 1 .. Default_Max_States) of State_Index;
+
+   procedure Populate_Shape_Cache (Expression : in out Regexp);
 
    function Nat (Value : Integer) return Natural is
      (if Value < 0 then 0 else Natural (Value));
@@ -735,13 +739,38 @@ package body Regexp is
       Case_Sensitive : Boolean)
       return Boolean
    is
-      Stack : array (Positive range 1 .. Max_Class_Tokens) of Boolean := [others => False];
+      --  Postfix evaluation writes an operand before reading its slot.  Do
+      --  not clear the full maximum-pattern stack for every input character.
+      Stack : array (Positive range 1 .. Max_Class_Tokens) of Boolean;
       Last  : Natural := 0;
    begin
       if Class.Count = 0 or else Class.First = 0
         or else Class.First + Class.Count - 1 > Max_Class_Pool
       then
          return False;
+      end if;
+
+      if Case_Sensitive then
+         declare
+            Hit    : Boolean := False;
+            Simple : Boolean := True;
+         begin
+            for Index in Class.First .. Class.First + Class.Count - 1 loop
+               case Pool (Index).Kind is
+                  when Class_Range =>
+                     Hit := Hit
+                       or else (CP >= Pool (Index).Lo and then CP <= Pool (Index).Hi);
+                  when Class_Union =>
+                     null;
+                  when others =>
+                     Simple := False;
+                     exit;
+               end case;
+            end loop;
+            if Simple then
+               return (if Class.Negated then not Hit else Hit);
+            end if;
+         end;
       end if;
 
       for Index in Class.First .. Class.First + Class.Count - 1 loop
@@ -1058,6 +1087,9 @@ package body Regexp is
       end;
       Expression.States (Positive (Index)).Modes := Modes;
       Expression.States (Positive (Index)).Character_Mode := Character_Mode;
+      if Modes /= (others => Option_Inherit) then
+         Expression.Has_Scoped_Options := True;
+      end if;
       if Character_Mode /= Expression.Compiled_Mode then
          Expression.Has_Mixed_Character_Modes := True;
       end if;
@@ -1112,6 +1144,9 @@ package body Regexp is
       Expression.States (Positive (Index)).Capture := Capture;
       Expression.States (Positive (Index)).Modes := Modes;
       Expression.States (Positive (Index)).Character_Mode := Character_Mode;
+      if Modes /= (others => Option_Inherit) then
+         Expression.Has_Scoped_Options := True;
+      end if;
       if Character_Mode /= Expression.Compiled_Mode then
          Expression.Has_Mixed_Character_Modes := True;
       end if;
@@ -2992,6 +3027,8 @@ package body Regexp is
       Patch_To (Result.Expression, Alternatives, Match);
       Result.Expression.Start := Alternatives.Start;
       Result.Expression.Valid := True;
+      Result.Expression.Native_AVX2 := Regexp_Native_Search.AVX2_Available;
+      Populate_Shape_Cache (Result.Expression);
       Store_Source (Result.Expression, Pattern, Source_Pattern);
       Result.Status := Compile_Ok;
       Result.Error_Offset := 0;
@@ -3146,7 +3183,9 @@ package body Regexp is
                Dot_Matches_Newline => Option_Inherit,
                Multiline_Anchors => Option_Inherit,
                Free_Spacing => Option_Inherit)
-              or else Node.Character_Mode /= Expression.Compiled_Mode
+              or else
+                (Node.Kind in Node_Char | Node_Any | Node_Class | Node_Backreference
+                 and then Node.Character_Mode /= Expression.Compiled_Mode)
             then
                Result.Has_Scoped_Options := True;
             end if;
@@ -4161,12 +4200,19 @@ package body Regexp is
       Steps   : in out Natural;
       Step_Limited : in out Boolean)
    is
+      --  Cancellation remains bounded without paying for an indirect callback
+      --  and, commonly, an atomic load on every NFA transition.  Step zero is
+      --  always polled, preserving immediate-abort behaviour.
+      Abort_Poll_Interval : constant Positive := 64;
    begin
       if Step_Limited then
          return;
       end if;
 
-      if Options.Abort_Callback /= null and then Options.Abort_Callback.all then
+      if Options.Abort_Callback /= null
+        and then Steps mod Abort_Poll_Interval = 0
+        and then Options.Abort_Callback.all
+      then
          Step_Limited := True;
          return;
       end if;
@@ -4676,6 +4722,8 @@ package body Regexp is
    procedure Add_State
      (Expression   : Regexp;
       Set          : in out Active_Set;
+      Active       : in out Active_List;
+      Active_Count : in out Natural;
       Index        : State_Index;
       Position     : Natural;
       Text         : String;
@@ -4683,8 +4731,10 @@ package body Regexp is
       Steps        : in out Natural;
       Step_Limited : in out Boolean)
    is
-      Pending : array (Positive range 1 .. Default_Max_States) of State_Index :=
-        [others => No_State];
+      --  Every queued state is written before it is read.  Size this closure
+      --  worklist to the compiled expression instead of clearing the global
+      --  2,048-state ceiling on every input character.
+      Pending : array (Positive range 1 .. Expression.State_Count) of State_Index;
       Head    : Positive := 1;
       Tail    : Natural := 0;
 
@@ -4704,7 +4754,14 @@ package body Regexp is
          end if;
 
          Set (Positive (Candidate)) := True;
-         if Tail < Default_Max_States then
+         if Active_Count < Expression.State_Count then
+            Active_Count := Active_Count + 1;
+            Active (Active_Count) := Candidate;
+         else
+            Step_Limited := True;
+            return;
+         end if;
+         if Tail < Expression.State_Count then
             Tail := Tail + 1;
             Pending (Tail) := Candidate;
          else
@@ -4715,8 +4772,8 @@ package body Regexp is
       Enqueue (Index);
 
       while Head <= Tail loop
-         pragma Loop_Invariant (Head in 1 .. Default_Max_States);
-         pragma Loop_Invariant (Tail <= Default_Max_States);
+         pragma Loop_Invariant (Head in 1 .. Expression.State_Count);
+         pragma Loop_Invariant (Tail <= Expression.State_Count);
          pragma Loop_Variant (Increases => Head);
 
          declare
@@ -4821,7 +4878,17 @@ package body Regexp is
                              (Expression, Node.Out_2, Text, Position, Options, Steps, Step_Limited,
                               Matched, End_Pos);
                            if Matched then
-                              Add_State (Expression, Set, Node.Out_1, End_Pos, Text, Options, Steps, Step_Limited);
+                              Add_State
+                                (Expression,
+                                 Set,
+                                 Active,
+                                 Active_Count,
+                                 Node.Out_1,
+                                 End_Pos,
+                                 Text,
+                                 Options,
+                                 Steps,
+                                 Step_Limited);
                            end if;
                         end;
 
@@ -4835,7 +4902,7 @@ package body Regexp is
             end if;
          end;
 
-         if Head = Default_Max_States then
+         if Head = Expression.State_Count then
             exit;
          end if;
          Head := Head + 1;
@@ -5833,6 +5900,932 @@ package body Regexp is
       end if;
    end Run_From_Atomic;
 
+   function Terminal_Plus_Tail (Expression : Regexp) return State_Index;
+
+   function Inspect_Terminal_Plus_Tail (Expression : Regexp) return State_Index is
+      Index     : State_Index := Expression.Start;
+      Inspected : Natural := 0;
+   begin
+      if not Expression.Valid
+        or else Expression.Has_Atomic
+        or else Expression.Has_Backreferences
+        or else Expression.Has_Mixed_Character_Modes
+        or else Expression.Has_Scoped_Options
+        or else Expression.Capture_Count /= 0
+        or else Index = No_State
+      then
+         return No_State;
+      end if;
+
+      loop
+         Inspected := Inspected + 1;
+         if Inspected > Expression.State_Count
+           or else Expression.States (Positive (Index)).Kind
+             not in Node_Char | Node_Any | Node_Class
+         then
+            return No_State;
+         end if;
+         declare
+            Next : constant State_Index := Expression.States (Positive (Index)).Out_1;
+         begin
+            if Next /= No_State
+              and then Expression.States (Positive (Next)).Kind = Node_Split
+              and then Expression.States (Positive (Next)).Out_1 = Index
+              and then Expression.States (Positive (Next)).Out_2 /= No_State
+              and then Expression.States
+                (Positive (Expression.States (Positive (Next)).Out_2)).Kind = Node_Match
+            then
+               return Index;
+            elsif Next = No_State then
+               return No_State;
+            else
+               Index := Next;
+            end if;
+         end;
+      end loop;
+   end Inspect_Terminal_Plus_Tail;
+
+   function Terminal_Plus_Tail (Expression : Regexp) return State_Index is
+     (Expression.Cached_Terminal_Plus_Tail);
+
+   function Is_Deterministic_Terminal_Plus
+     (Expression : Regexp) return Boolean is
+     (Terminal_Plus_Tail (Expression) /= No_State);
+
+   procedure Inspect_Terminal_Star_Shape
+     (Expression  : Regexp;
+      Prefix_Tail : out State_Index;
+      Repeat_Node : out State_Index)
+   is
+      Index     : State_Index := Expression.Start;
+      Inspected : Natural := 0;
+   begin
+      Prefix_Tail := No_State;
+      Repeat_Node := No_State;
+      if not Expression.Valid
+        or else Expression.Has_Atomic
+        or else Expression.Has_Backreferences
+        or else Expression.Has_Mixed_Character_Modes
+        or else Expression.Has_Scoped_Options
+        or else Expression.Capture_Count /= 0
+        or else Index = No_State
+      then
+         return;
+      end if;
+
+      loop
+         Inspected := Inspected + 1;
+         if Inspected > Expression.State_Count
+           or else Expression.States (Positive (Index)).Kind
+             not in Node_Char | Node_Any | Node_Class
+         then
+            return;
+         end if;
+         declare
+            Next : constant State_Index := Expression.States (Positive (Index)).Out_1;
+         begin
+            if Next /= No_State
+              and then Expression.States (Positive (Next)).Kind = Node_Split
+              and then Expression.States (Positive (Next)).Out_1 /= No_State
+              and then Expression.States
+                (Positive (Expression.States (Positive (Next)).Out_1)).Kind
+                  in Node_Char | Node_Any | Node_Class
+              and then Expression.States
+                (Positive (Expression.States (Positive (Next)).Out_1)).Out_1 = Next
+              and then Expression.States (Positive (Next)).Out_2 /= No_State
+              and then Expression.States
+                (Positive (Expression.States (Positive (Next)).Out_2)).Kind = Node_Match
+            then
+               Prefix_Tail := Index;
+               Repeat_Node := Expression.States (Positive (Next)).Out_1;
+               return;
+            elsif Next = No_State then
+               return;
+            else
+               Index := Next;
+            end if;
+         end;
+      end loop;
+   end Inspect_Terminal_Star_Shape;
+
+   procedure Terminal_Star_Shape
+     (Expression  : Regexp;
+      Prefix_Tail : out State_Index;
+      Repeat_Node : out State_Index) is
+   begin
+      Prefix_Tail := Expression.Cached_Terminal_Star_Prefix_Tail;
+      Repeat_Node := Expression.Cached_Terminal_Star_Repeat;
+   end Terminal_Star_Shape;
+
+   procedure Identical_Terminal_Run_Shape
+     (Expression  : Regexp;
+      Minimum     : out Natural;
+      Repeat_Node : out State_Index) is
+   begin
+      Minimum := Expression.Cached_Terminal_Run_Minimum;
+      Repeat_Node := Expression.Cached_Terminal_Run_Repeat;
+   end Identical_Terminal_Run_Shape;
+
+   function Is_Deterministic_Terminal_Run
+     (Expression : Regexp) return Boolean
+   is
+      Minimum : Natural;
+      Repeat_Node : State_Index;
+   begin
+      Identical_Terminal_Run_Shape (Expression, Minimum, Repeat_Node);
+      return Minimum > 0;
+   end Is_Deterministic_Terminal_Run;
+
+   function Deterministic_Terminal_Run_Overlap
+     (Expression : Regexp) return Natural
+   is
+      Minimum : Natural;
+      Repeat_Node : State_Index;
+   begin
+      Identical_Terminal_Run_Shape (Expression, Minimum, Repeat_Node);
+      if Minimum = 0 then
+         return 0;
+      elsif Minimum > (Natural'Last - 3) / 4 then
+         return Natural'Last;
+      else
+         return Minimum * 4 + 3;
+      end if;
+   end Deterministic_Terminal_Run_Overlap;
+
+   function Deterministic_Terminal_Run_Excludes
+     (Expression : Regexp;
+      Value      : Character;
+      Options    : Match_Options := (others => <>)) return Boolean
+   is
+      Minimum : Natural;
+      Repeat_Node : State_Index;
+      Text : constant String := String'(1 => Value);
+   begin
+      Identical_Terminal_Run_Shape (Expression, Minimum, Repeat_Node);
+      if Minimum = 0 then
+         return False;
+      end if;
+      declare
+         Node : State renames Expression.States (Positive (Repeat_Node));
+      begin
+         return
+           (case Node.Kind is
+               when Node_Char =>
+                 not Char_Matches
+                   (Expression, Node, Text, 1, Effective_Case_Sensitive (Node, Options)),
+               when Node_Any =>
+                 not Any_Matches (Expression, Node, Text, 1, Options),
+               when Node_Class =>
+                 not Class_Matches
+                   (Expression, Node, Text, 1, Effective_Case_Sensitive (Node, Options)),
+               when others => False);
+      end;
+   end Deterministic_Terminal_Run_Excludes;
+
+   procedure Deterministic_ASCII_Terminal_Range
+     (Expression : Regexp;
+      Options    : Match_Options;
+      Minimum    : out Natural;
+      Low        : out Character;
+      High       : out Character;
+      Available  : out Boolean)
+   is
+      Repeat_Node : State_Index;
+   begin
+      Minimum := 0;
+      Low := Character'First;
+      High := Character'First;
+      Available := False;
+      Identical_Terminal_Run_Shape (Expression, Minimum, Repeat_Node);
+      if Minimum = 0 or else Options.Whole_Word then
+         return;
+      end if;
+      declare
+         Node : State renames Expression.States (Positive (Repeat_Node));
+      begin
+         if not Effective_Case_Sensitive (Node, Options)
+           or else Node.Kind /= Node_Class
+           or else Node.Class.Negated
+           or else Node.Class.First = 0
+           or else Node.Class.Count /= 1
+           or else Expression.Class_Pool (Positive (Node.Class.First)).Kind /= Class_Range
+         then
+            Available := False;
+            return;
+         end if;
+         declare
+            Token : Class_Token renames Expression.Class_Pool (Positive (Node.Class.First));
+         begin
+            if Token.Hi <= Code_Point (Character'Pos (Character'Last)) then
+               Low := Character'Val (Token.Lo);
+               High := Character'Val (Token.Hi);
+               Available := True;
+            end if;
+         end;
+      end;
+   end Deterministic_ASCII_Terminal_Range;
+
+   procedure Try_Run_Terminal_Plus
+     (Expression  : Regexp;
+      Text        : String;
+      Start_Pos   : Positive;
+      Require_End : Boolean;
+      Options     : Match_Options;
+      Applied     : out Boolean;
+      Result      : out Match_Result)
+   is
+      Tail         : State_Index := No_State;
+      Index        : State_Index := Expression.Start;
+      Position     : Natural := Start_Pos;
+      Steps        : Natural := 0;
+      Step_Limited : Boolean := False;
+      Best_Matched : Boolean := False;
+      Best_Last    : Natural := 0;
+
+      procedure Consume (Count : Positive);
+      procedure Node_Matches
+        (State_Number : State_Index;
+         At_Position  : Natural;
+         Matches      : out Boolean;
+         Width        : out Positive);
+      procedure Consider_Match;
+
+      procedure Consume (Count : Positive) is
+      begin
+         for I in 1 .. Count loop
+            Consume_Step (Options, Steps, Step_Limited);
+            exit when Step_Limited;
+         end loop;
+      end Consume;
+
+      procedure Node_Matches
+        (State_Number : State_Index;
+         At_Position  : Natural;
+         Matches      : out Boolean;
+         Width        : out Positive)
+      is
+         Node : State renames Expression.States (Positive (State_Number));
+      begin
+         Width := 1;
+         if At_Position > Nat (Text'Last) then
+            Matches := False;
+            return;
+         end if;
+         Width := Step_Width (Expression, Text, Positive (At_Position));
+         case Node.Kind is
+            when Node_Char =>
+               Matches := Char_Matches
+                 (Expression,
+                  Node,
+                  Text,
+                  Positive (At_Position),
+                  Effective_Case_Sensitive (Node, Options));
+            when Node_Any =>
+               Matches := Any_Matches
+                 (Expression, Node, Text, Positive (At_Position), Options);
+            when Node_Class =>
+               Matches := Class_Matches
+                 (Expression,
+                  Node,
+                  Text,
+                  Positive (At_Position),
+                  Effective_Case_Sensitive (Node, Options));
+            when others =>
+               Matches := False;
+         end case;
+      end Node_Matches;
+
+      procedure Consider_Match is
+         Last : constant Natural := (if Position = 0 then 0 else Position - 1);
+      begin
+         if (not Require_End or else Position > Nat (Text'Last))
+           and then
+             (not Options.Whole_Word
+              or else Whole_Word_Passes (Text, Start_Pos, Last, Options))
+         then
+            Best_Matched := True;
+            Best_Last := Last;
+         end if;
+      end Consider_Match;
+   begin
+      Applied := False;
+      Result := (Status => No_Match, others => <>);
+      Tail := Terminal_Plus_Tail (Expression);
+      if Tail = No_State then
+         return;
+      end if;
+
+      Applied := True;
+      Index := Expression.Start;
+      Consume (1); --  Initial epsilon closure adds the first consuming state.
+      if Step_Limited then
+         Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+         return;
+      end if;
+
+      loop
+         declare
+            Matches : Boolean;
+            Width   : Positive;
+         begin
+            Consume (1); --  Process the current consuming state.
+            if Step_Limited then
+               Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Node_Matches (Index, Position, Matches, Width);
+            if not Matches then
+               Result := (Status => No_Match, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Position := Position + Width;
+         end;
+
+         exit when Index = Tail;
+         Index := Expression.States (Positive (Index)).Out_1;
+         Consume (1); --  Closure adds the next consuming state.
+         if Step_Limited then
+            Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+            return;
+         end if;
+      end loop;
+
+      --  The tail transition adds split, loop, and match states.
+      Consume (3);
+      if Step_Limited then
+         Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+         return;
+      end if;
+      Consider_Match;
+      if Best_Matched and then Expression.Prefer_First_Match then
+         Result :=
+           (Status => Match_Ok,
+            First => Relative_First (Text, Start_Pos),
+            Last => Relative_Last (Text, Best_Last),
+            Steps_Used => Steps);
+         return;
+      end if;
+
+      while Position <= Nat (Text'Last) loop
+         declare
+            Matches : Boolean;
+            Width   : Positive;
+         begin
+            --  The active closure contains split, loop, and match.
+            Consume (3);
+            if Step_Limited then
+               Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Node_Matches (Tail, Position, Matches, Width);
+            exit when not Matches;
+            Position := Position + Width;
+            Consume (3);
+            if Step_Limited then
+               Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Consider_Match;
+            if Best_Matched and then Expression.Prefer_First_Match then
+               exit;
+            end if;
+         end;
+      end loop;
+
+      if Best_Matched then
+         Result :=
+           (Status => Match_Ok,
+            First => Relative_First (Text, Start_Pos),
+            Last => Relative_Last (Text, Best_Last),
+            Steps_Used => Steps);
+      else
+         Result := (Status => No_Match, Steps_Used => Steps, others => <>);
+      end if;
+   end Try_Run_Terminal_Plus;
+
+   procedure Try_Run_Terminal_Star
+     (Expression  : Regexp;
+      Text        : String;
+      Start_Pos   : Positive;
+      Require_End : Boolean;
+      Options     : Match_Options;
+      Applied     : out Boolean;
+      Result      : out Match_Result)
+   is
+      Prefix_Tail : State_Index := No_State;
+      Repeat_Node : State_Index := No_State;
+      Index        : State_Index := Expression.Start;
+      Position     : Natural := Start_Pos;
+      Steps        : Natural := 0;
+      Step_Limited : Boolean := False;
+      Best_Matched : Boolean := False;
+      Best_Last    : Natural := 0;
+
+      procedure Consume (Count : Positive);
+      procedure Node_Matches
+        (State_Number : State_Index;
+         At_Position  : Natural;
+         Matches      : out Boolean;
+         Width        : out Positive);
+      procedure Consider_Match;
+
+      procedure Consume (Count : Positive) is
+      begin
+         for I in 1 .. Count loop
+            Consume_Step (Options, Steps, Step_Limited);
+            exit when Step_Limited;
+         end loop;
+      end Consume;
+
+      procedure Node_Matches
+        (State_Number : State_Index;
+         At_Position  : Natural;
+         Matches      : out Boolean;
+         Width        : out Positive)
+      is
+         Node : State renames Expression.States (Positive (State_Number));
+      begin
+         Width := 1;
+         if At_Position > Nat (Text'Last) then
+            Matches := False;
+            return;
+         end if;
+         Width := Step_Width (Expression, Text, Positive (At_Position));
+         case Node.Kind is
+            when Node_Char =>
+               Matches := Char_Matches
+                 (Expression,
+                  Node,
+                  Text,
+                  Positive (At_Position),
+                  Effective_Case_Sensitive (Node, Options));
+            when Node_Any =>
+               Matches := Any_Matches
+                 (Expression, Node, Text, Positive (At_Position), Options);
+            when Node_Class =>
+               Matches := Class_Matches
+                 (Expression,
+                  Node,
+                  Text,
+                  Positive (At_Position),
+                  Effective_Case_Sensitive (Node, Options));
+            when others =>
+               Matches := False;
+         end case;
+      end Node_Matches;
+
+      procedure Consider_Match is
+         Last : constant Natural := (if Position = 0 then 0 else Position - 1);
+      begin
+         if (not Require_End or else Position > Nat (Text'Last))
+           and then
+             (not Options.Whole_Word
+              or else Whole_Word_Passes (Text, Start_Pos, Last, Options))
+         then
+            Best_Matched := True;
+            Best_Last := Last;
+         end if;
+      end Consider_Match;
+   begin
+      Applied := False;
+      Result := (Status => No_Match, others => <>);
+      Terminal_Star_Shape (Expression, Prefix_Tail, Repeat_Node);
+      if Prefix_Tail = No_State then
+         return;
+      end if;
+
+      Applied := True;
+      Consume (1);
+      if Step_Limited then
+         Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+         return;
+      end if;
+
+      loop
+         declare
+            Matches : Boolean;
+            Width   : Positive;
+         begin
+            Consume (1);
+            if Step_Limited then
+               Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Node_Matches (Index, Position, Matches, Width);
+            if not Matches then
+               Result := (Status => No_Match, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Position := Position + Width;
+         end;
+
+         exit when Index = Prefix_Tail;
+         Index := Expression.States (Positive (Index)).Out_1;
+         Consume (1);
+         if Step_Limited then
+            Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+            return;
+         end if;
+      end loop;
+
+      Consume (3);
+      if Step_Limited then
+         Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+         return;
+      end if;
+      Consider_Match;
+      if Best_Matched and then Expression.Prefer_First_Match then
+         Result :=
+           (Status => Match_Ok,
+            First => Relative_First (Text, Start_Pos),
+            Last => Relative_Last (Text, Best_Last),
+            Steps_Used => Steps);
+         return;
+      end if;
+
+      while Position <= Nat (Text'Last) loop
+         declare
+            Matches : Boolean;
+            Width   : Positive;
+         begin
+            Consume (3);
+            if Step_Limited then
+               Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Node_Matches (Repeat_Node, Position, Matches, Width);
+            exit when not Matches;
+            Position := Position + Width;
+            Consume (3);
+            if Step_Limited then
+               Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Consider_Match;
+            if Best_Matched and then Expression.Prefer_First_Match then
+               exit;
+            end if;
+         end;
+      end loop;
+
+      if Best_Matched then
+         Result :=
+           (Status => Match_Ok,
+            First => Relative_First (Text, Start_Pos),
+            Last => Relative_Last (Text, Best_Last),
+            Steps_Used => Steps);
+      else
+         Result := (Status => No_Match, Steps_Used => Steps, others => <>);
+      end if;
+   end Try_Run_Terminal_Star;
+
+   procedure Inspect_Anchored_Star_Shape
+     (Expression  : Regexp;
+      Anchor_Node : out State_Index;
+      Repeat_Node : out State_Index;
+      Suffix_Node : out State_Index)
+   is
+      Split     : State_Index;
+      Index     : State_Index;
+      Inspected : Natural := 0;
+   begin
+      Anchor_Node := No_State;
+      Repeat_Node := No_State;
+      Suffix_Node := No_State;
+      if not Expression.Valid
+        or else Expression.Has_Atomic
+        or else Expression.Has_Backreferences
+        or else Expression.Has_Mixed_Character_Modes
+        or else Expression.Has_Scoped_Options
+        or else Expression.Capture_Count /= 0
+        or else Expression.Start = No_State
+        or else Expression.States (Positive (Expression.Start)).Kind
+          not in Node_Start_Line | Node_Start_Absolute
+      then
+         return;
+      end if;
+
+      Split := Expression.States (Positive (Expression.Start)).Out_1;
+      if Split = No_State
+        or else Expression.States (Positive (Split)).Kind /= Node_Split
+        or else Expression.States (Positive (Split)).Out_1 = No_State
+        or else Expression.States (Positive (Split)).Out_2 = No_State
+      then
+         return;
+      end if;
+
+      Repeat_Node := Expression.States (Positive (Split)).Out_1;
+      Suffix_Node := Expression.States (Positive (Split)).Out_2;
+      if Expression.States (Positive (Repeat_Node)).Kind
+           not in Node_Char | Node_Any | Node_Class
+        or else Expression.States (Positive (Repeat_Node)).Out_1 /= Split
+      then
+         Repeat_Node := No_State;
+         Suffix_Node := No_State;
+         return;
+      end if;
+
+      Index := Suffix_Node;
+      while Index /= No_State and then Inspected < Expression.State_Count loop
+         Inspected := Inspected + 1;
+         case Expression.States (Positive (Index)).Kind is
+            when Node_Char | Node_Any | Node_Class =>
+               Index := Expression.States (Positive (Index)).Out_1;
+            when Node_Match =>
+               Anchor_Node := Expression.Start;
+               return;
+            when others =>
+               exit;
+         end case;
+      end loop;
+
+      Anchor_Node := No_State;
+      Repeat_Node := No_State;
+      Suffix_Node := No_State;
+   end Inspect_Anchored_Star_Shape;
+
+   procedure Anchored_Star_Shape
+     (Expression  : Regexp;
+      Anchor_Node : out State_Index;
+      Repeat_Node : out State_Index;
+      Suffix_Node : out State_Index) is
+   begin
+      Anchor_Node := Expression.Cached_Anchored_Star_Anchor;
+      Repeat_Node := Expression.Cached_Anchored_Star_Repeat;
+      Suffix_Node := Expression.Cached_Anchored_Star_Suffix;
+   end Anchored_Star_Shape;
+
+   procedure Inspect_Identical_Terminal_Run_Shape
+     (Expression  : Regexp;
+      Minimum     : out Natural;
+      Repeat_Node : out State_Index)
+   is
+      Prefix_Tail : State_Index;
+      Index       : State_Index;
+
+      function Same_Predicate (Left, Right : State) return Boolean is
+        (Left.Kind = Right.Kind
+         and then Left.Character_Mode = Right.Character_Mode
+         and then Left.Modes = Right.Modes
+         and then
+           (case Left.Kind is
+               when Node_Char  => Left.Ch = Right.Ch,
+               when Node_Class => Left.Class = Right.Class,
+               when Node_Any   => True,
+               when others     => False));
+   begin
+      Minimum := 0;
+      Inspect_Terminal_Star_Shape (Expression, Prefix_Tail, Repeat_Node);
+      if Prefix_Tail = No_State then
+         return;
+      end if;
+
+      Index := Expression.Start;
+      loop
+         if not Same_Predicate
+           (Expression.States (Positive (Index)),
+            Expression.States (Positive (Repeat_Node)))
+         then
+            Minimum := 0;
+            Repeat_Node := No_State;
+            return;
+         end if;
+         Minimum := Minimum + 1;
+         exit when Index = Prefix_Tail;
+         Index := Expression.States (Positive (Index)).Out_1;
+      end loop;
+   end Inspect_Identical_Terminal_Run_Shape;
+
+   procedure Populate_Shape_Cache (Expression : in out Regexp) is
+      Prefix_Tail : State_Index;
+      Repeat_Node : State_Index;
+      Minimum     : Natural;
+      Anchor_Node : State_Index;
+      Suffix_Node : State_Index;
+   begin
+      Expression.Cached_Terminal_Plus_Tail := Inspect_Terminal_Plus_Tail (Expression);
+      Inspect_Terminal_Star_Shape (Expression, Prefix_Tail, Repeat_Node);
+      Expression.Cached_Terminal_Star_Prefix_Tail := Prefix_Tail;
+      Expression.Cached_Terminal_Star_Repeat := Repeat_Node;
+      Inspect_Identical_Terminal_Run_Shape (Expression, Minimum, Repeat_Node);
+      Expression.Cached_Terminal_Run_Minimum := Minimum;
+      Expression.Cached_Terminal_Run_Repeat := Repeat_Node;
+      if Repeat_Node /= No_State then
+         declare
+            Node : State renames Expression.States (Positive (Repeat_Node));
+         begin
+            if Node.Kind = Node_Class
+              and then Node.Class.First /= 0
+              and then Node.Class.Count = 1
+              and then not Node.Class.Negated
+              and then Expression.Class_Pool (Positive (Node.Class.First)).Kind = Class_Range
+              and then Expression.Class_Pool (Positive (Node.Class.First)).Hi < 16#80#
+            then
+               Expression.Cached_Terminal_Run_ASCII := True;
+               Expression.Cached_Terminal_Run_Low :=
+                 Character'Val (Expression.Class_Pool (Positive (Node.Class.First)).Lo);
+               Expression.Cached_Terminal_Run_High :=
+                 Character'Val (Expression.Class_Pool (Positive (Node.Class.First)).Hi);
+            end if;
+         end;
+      end if;
+      Inspect_Anchored_Star_Shape
+        (Expression, Anchor_Node, Repeat_Node, Suffix_Node);
+      Expression.Cached_Anchored_Star_Anchor := Anchor_Node;
+      Expression.Cached_Anchored_Star_Repeat := Repeat_Node;
+      Expression.Cached_Anchored_Star_Suffix := Suffix_Node;
+   end Populate_Shape_Cache;
+
+   function Is_Deterministic_Anchored_Star
+     (Expression : Regexp) return Boolean
+   is
+      Anchor_Node : State_Index;
+      Repeat_Node : State_Index;
+      Suffix_Node : State_Index;
+   begin
+      Anchored_Star_Shape (Expression, Anchor_Node, Repeat_Node, Suffix_Node);
+      return Anchor_Node /= No_State;
+   end Is_Deterministic_Anchored_Star;
+
+   procedure Try_Run_Anchored_Star
+     (Expression  : Regexp;
+      Text        : String;
+      Start_Pos   : Positive;
+      Require_End : Boolean;
+      Options     : Match_Options;
+      Applied     : out Boolean;
+      Result      : out Match_Result)
+   is
+      Anchor_Node : State_Index;
+      Repeat_Node : State_Index;
+      Suffix_Node : State_Index;
+      Position    : Natural := Start_Pos;
+      Steps       : Natural := 0;
+      Step_Limited : Boolean := False;
+      Best_Matched : Boolean := False;
+      Best_Last    : Natural := 0;
+
+      procedure Consume;
+      procedure Node_Matches
+        (State_Number : State_Index;
+         At_Position  : Natural;
+         Matches      : out Boolean;
+         Width        : out Positive);
+      procedure Try_Suffix;
+
+      procedure Consume is
+      begin
+         Consume_Step (Options, Steps, Step_Limited);
+      end Consume;
+
+      procedure Node_Matches
+        (State_Number : State_Index;
+         At_Position  : Natural;
+         Matches      : out Boolean;
+         Width        : out Positive)
+      is
+         Node : State renames Expression.States (Positive (State_Number));
+      begin
+         Width := 1;
+         if At_Position > Nat (Text'Last) then
+            Matches := False;
+            return;
+         end if;
+         Width :=
+           (if Expression.Compiled_Mode = ASCII_Mode
+              or else Character'Pos (Text (Positive (At_Position))) < 16#80#
+            then 1
+            else Step_Width (Expression, Text, Positive (At_Position)));
+         case Node.Kind is
+            when Node_Char =>
+               Matches := Char_Matches
+                 (Expression,
+                  Node,
+                  Text,
+                  Positive (At_Position),
+                  Effective_Case_Sensitive (Node, Options));
+            when Node_Any =>
+               Matches := Any_Matches
+                 (Expression, Node, Text, Positive (At_Position), Options);
+            when Node_Class =>
+               Matches := Class_Matches
+                 (Expression,
+                  Node,
+                  Text,
+                  Positive (At_Position),
+                  Effective_Case_Sensitive (Node, Options));
+            when others =>
+               Matches := False;
+         end case;
+      end Node_Matches;
+
+      procedure Try_Suffix is
+         Index       : State_Index := Suffix_Node;
+         Suffix_Pos  : Natural := Position;
+         Matches     : Boolean;
+         Width       : Positive;
+         Candidate_Last : Natural;
+      begin
+         loop
+            Consume;
+            if Step_Limited then
+               return;
+            end if;
+            case Expression.States (Positive (Index)).Kind is
+               when Node_Char | Node_Any | Node_Class =>
+                  Node_Matches (Index, Suffix_Pos, Matches, Width);
+                  if not Matches then
+                     return;
+                  end if;
+                  Suffix_Pos := Suffix_Pos + Width;
+                  Index := Expression.States (Positive (Index)).Out_1;
+               when Node_Match =>
+                  Candidate_Last := (if Suffix_Pos = 0 then 0 else Suffix_Pos - 1);
+                  if (not Require_End or else Suffix_Pos > Nat (Text'Last))
+                    and then
+                      (not Options.Whole_Word
+                       or else Whole_Word_Passes (Text, Start_Pos, Candidate_Last, Options))
+                  then
+                     Best_Matched := True;
+                     Best_Last := Candidate_Last;
+                  end if;
+                  return;
+               when others =>
+                  return;
+            end case;
+         end loop;
+      end Try_Suffix;
+   begin
+      Applied := False;
+      Result := (Status => No_Match, others => <>);
+      Anchored_Star_Shape (Expression, Anchor_Node, Repeat_Node, Suffix_Node);
+      if Anchor_Node = No_State then
+         return;
+      end if;
+      Applied := True;
+
+      Consume;
+      if Step_Limited then
+         Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+         return;
+      end if;
+      declare
+         Anchor : State renames Expression.States (Positive (Anchor_Node));
+         Passed : constant Boolean :=
+           (case Anchor.Kind is
+               when Node_Start_Absolute => Start_Pos = Nat (Text'First),
+               when Node_Start_Line =>
+                 Start_Pos = Nat (Text'First)
+                 or else
+                   (Effective_Multiline_Anchors (Anchor, Options)
+                    and then Start_Pos > Nat (Text'First)
+                    and then Start_Pos <= Nat (Text'Last) + 1
+                    and then
+                      (Text (Positive (Start_Pos - 1)) = Character'Val (10)
+                       or else Text (Positive (Start_Pos - 1)) = Character'Val (13))),
+               when others => False);
+      begin
+         if not Passed then
+            Result := (Status => No_Match, Steps_Used => Steps, others => <>);
+            return;
+         end if;
+      end;
+
+      loop
+         Try_Suffix;
+         if Step_Limited then
+            Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+            return;
+         elsif Best_Matched and then Expression.Prefer_First_Match then
+            exit;
+         end if;
+
+         declare
+            Matches : Boolean;
+            Width   : Positive;
+         begin
+            Consume;
+            if Step_Limited then
+               Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            Node_Matches (Repeat_Node, Position, Matches, Width);
+            exit when not Matches;
+            Position := Position + Width;
+         end;
+      end loop;
+
+      if Best_Matched then
+         Result :=
+           (Status => Match_Ok,
+            First => Relative_First (Text, Start_Pos),
+            Last => Relative_Last (Text, Best_Last),
+            Steps_Used => Steps);
+      else
+         Result := (Status => No_Match, Steps_Used => Steps, others => <>);
+      end if;
+   end Try_Run_Anchored_Star;
+
    --  Current and Next come from the caller for the same reason as in
    --  Run_From_With_Captures: an Active_Set has one flag per possible state,
    --  and clearing all of them at every starting position a search tries cost
@@ -5860,6 +6853,13 @@ package body Regexp is
       Last         : Natural;
       Capture_Found : Match_Result;
       Capture_Set_Value : Capture_Set := [others => <>];
+      Current_List  : Active_List;
+      Next_List     : Active_List;
+      Current_Count : Natural := 0;
+      Next_Count    : Natural := 0;
+      Point         : Code_Point := 0;
+      Unit_Valid    : Boolean := True;
+      Fast_Applied  : Boolean;
    begin
       if not Expression.Valid then
          Result := (Status => Invalid_Regexp, others => <>);
@@ -5886,13 +6886,42 @@ package body Regexp is
          return;
       end if;
 
+      Try_Run_Anchored_Star
+        (Expression, Text, Start_Pos, Require_End, Options, Fast_Applied, Result);
+      if Fast_Applied then
+         return;
+      end if;
+
+      Try_Run_Terminal_Plus
+        (Expression, Text, Start_Pos, Require_End, Options, Fast_Applied, Result);
+      if Fast_Applied then
+         return;
+      end if;
+
+      Try_Run_Terminal_Star
+        (Expression, Text, Start_Pos, Require_End, Options, Fast_Applied, Result);
+      if Fast_Applied then
+         return;
+      end if;
+
       --  Whatever the previous starting position left behind, over the states
       --  the expression actually has.
       for I in 1 .. Expression.State_Count loop
          Current (I) := False;
+         Next (I) := False;
       end loop;
 
-      Add_State (Expression, Current, Expression.Start, Pos, Text, Options, Steps, Step_Limited);
+      Add_State
+        (Expression,
+         Current,
+         Current_List,
+         Current_Count,
+         Expression.Start,
+         Pos,
+         Text,
+         Options,
+         Steps,
+         Step_Limited);
       if Step_Limited then
          Result :=
            (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
@@ -5906,8 +6935,8 @@ package body Regexp is
          pragma Loop_Variant (Increases => Pos);
 
          Matched := False;
-         for I in 1 .. Expression.State_Count loop
-            if Current (I) and then Expression.States (I).Kind = Node_Match then
+         for I in 1 .. Current_Count loop
+            if Expression.States (Positive (Current_List (I))).Kind = Node_Match then
                Matched := True;
             end if;
          end loop;
@@ -5933,14 +6962,20 @@ package body Regexp is
          end if;
 
          exit when Pos > Nat (Text'Last);
-         W := Step_Width (Expression, Text, Positive (Pos));
+         if Expression.Compiled_Mode = UTF_8_Mode then
+            Decode_Utf8 (Text, Positive (Pos), Point, W, Unit_Valid);
+         else
+            Point := Code_Point (Character'Pos (Text (Positive (Pos))));
+            W := 1;
+            Unit_Valid := True;
+         end if;
 
-         for I in 1 .. Expression.State_Count loop
-            Next (I) := False;
-         end loop;
-         for I in 1 .. Expression.State_Count loop
-            if Current (I) then
-               Node := Expression.States (I);
+         Next_Count := 0;
+         for I in 1 .. Current_Count loop
+            declare
+               State_Position : constant Positive := Positive (Current_List (I));
+            begin
+               Node := Expression.States (State_Position);
                Consume_Step (Options, Steps, Step_Limited);
                if Step_Limited then
                   Result :=
@@ -5951,23 +6986,72 @@ package body Regexp is
 
                case Node.Kind is
                   when Node_Char =>
-                     if Char_Matches
-                         (Expression, Node, Text, Positive (Pos), Effective_Case_Sensitive (Node, Options))
+                     if Unit_Valid
+                       and then
+                         (if Expression.Compiled_Mode = UTF_8_Mode
+                          then Equal_Code_Points
+                            (Code_Point (Character'Pos (Node.Ch)),
+                             Point,
+                             Effective_Case_Sensitive (Node, Options))
+                          else Equal_Chars
+                            (Node.Ch,
+                             Text (Positive (Pos)),
+                             Effective_Case_Sensitive (Node, Options)))
                      then
-                        Add_State (Expression, Next, Node.Out_1, Pos + W, Text, Options, Steps, Step_Limited);
+                        Add_State
+                          (Expression,
+                           Next,
+                           Next_List,
+                           Next_Count,
+                           Node.Out_1,
+                           Pos + W,
+                           Text,
+                           Options,
+                           Steps,
+                           Step_Limited);
                      end if;
 
                   when Node_Any =>
-                     if Any_Matches (Expression, Node, Text, Positive (Pos), Options)
+                     if Unit_Valid
+                       and then
+                         (Effective_Dot_Matches_Newline (Node, Options)
+                          or else
+                            (Text (Positive (Pos)) /= Character'Val (10)
+                             and then Text (Positive (Pos)) /= Character'Val (13)))
                      then
-                        Add_State (Expression, Next, Node.Out_1, Pos + W, Text, Options, Steps, Step_Limited);
+                        Add_State
+                          (Expression,
+                           Next,
+                           Next_List,
+                           Next_Count,
+                           Node.Out_1,
+                           Pos + W,
+                           Text,
+                           Options,
+                           Steps,
+                           Step_Limited);
                      end if;
 
                   when Node_Class =>
-                     if Class_Matches
-                         (Expression, Node, Text, Positive (Pos), Effective_Case_Sensitive (Node, Options))
+                     if Unit_Valid
+                       and then Matches_Stored
+                         (Node.Class,
+                          Expression.Class_Pool,
+                          Point,
+                          Expression.Compiled_Mode,
+                          Effective_Case_Sensitive (Node, Options))
                      then
-                        Add_State (Expression, Next, Node.Out_1, Pos + W, Text, Options, Steps, Step_Limited);
+                        Add_State
+                          (Expression,
+                           Next,
+                           Next_List,
+                           Next_Count,
+                           Node.Out_1,
+                           Pos + W,
+                           Text,
+                           Options,
+                           Steps,
+                           Step_Limited);
                      end if;
 
                   when others =>
@@ -5980,15 +7064,21 @@ package body Regexp is
                      others => <>);
                   return;
                end if;
-            end if;
+            end;
          end loop;
 
-         if not Has_Active (Next, Expression.State_Count) then
+         if Next_Count = 0 then
             exit;
          end if;
 
-         for I in 1 .. Expression.State_Count loop
-            Current (I) := Next (I);
+         for I in 1 .. Current_Count loop
+            Current (Positive (Current_List (I))) := False;
+         end loop;
+         Current_Count := Next_Count;
+         for I in 1 .. Next_Count loop
+            Current_List (I) := Next_List (I);
+            Current (Positive (Next_List (I))) := True;
+            Next (Positive (Next_List (I))) := False;
          end loop;
          Pos := Pos + W;
       end loop;
@@ -6034,16 +7124,234 @@ package body Regexp is
       Options    : Match_Options := (others => <>))
       return Match_Result
    is
-      Result      : Match_Result;
-      Start       : Positive;
-      Total_Steps : Natural := 0;
-      Remaining   : Natural;
-      Run_Options : Match_Options := Options;
+      Result : Match_Result;
 
-      --  The state sets for the walk below, initialised once for the whole
-      --  search rather than at every starting position it tries.
-      Current_States : Active_Set := [others => False];
-      Next_States    : Active_Set := [others => False];
+      function Identical_Terminal_Run_Minimum return Natural is
+         Minimum     : Natural;
+         Repeat_Node : State_Index;
+      begin
+         Identical_Terminal_Run_Shape (Expression, Minimum, Repeat_Node);
+         return Minimum;
+      end Identical_Terminal_Run_Minimum;
+
+      procedure Try_Find_Identical_Terminal_Run
+        (Minimum : Natural;
+         Applied : out Boolean;
+         Found   : out Match_Result)
+      is
+         Prefix_Tail : State_Index;
+         Repeat_Node : State_Index;
+         Position    : Natural := Nat (Text'First) + (From - 1);
+         Run_First   : Natural := 0;
+         Run_Count   : Natural := 0;
+         Last        : Natural := 0;
+         Width       : Positive;
+         Matches     : Boolean;
+         Steps       : Natural := 0;
+         Step_Limited : Boolean := False;
+         Fast_Range  : Boolean := False;
+         Range_Lo    : Code_Point := 0;
+         Range_Hi    : Code_Point := 0;
+
+         procedure Test_Node;
+         procedure Test_Node is
+            Node : State renames Expression.States (Positive (Repeat_Node));
+         begin
+            Width :=
+              (if Expression.Compiled_Mode = ASCII_Mode
+                 or else Character'Pos (Text (Positive (Position))) < 16#80#
+               then 1
+               else Step_Width (Expression, Text, Positive (Position)));
+            case Node.Kind is
+               when Node_Char =>
+                  Matches := Char_Matches
+                    (Expression,
+                     Node,
+                     Text,
+                     Positive (Position),
+                     Effective_Case_Sensitive (Node, Options));
+               when Node_Any =>
+                  Matches := Any_Matches
+                    (Expression, Node, Text, Positive (Position), Options);
+               when Node_Class =>
+                  if Character'Pos (Text (Positive (Position))) < 16#80#
+                    and then Effective_Case_Sensitive (Node, Options)
+                    and then Node.Class.First /= 0
+                    and then Node.Class.Count = 1
+                    and then Expression.Class_Pool (Positive (Node.Class.First)).Kind = Class_Range
+                  then
+                     declare
+                        Token : Class_Token renames
+                          Expression.Class_Pool (Positive (Node.Class.First));
+                        Point : constant Code_Point :=
+                          Code_Point (Character'Pos (Text (Positive (Position))));
+                     begin
+                        Matches := (Point in Token.Lo .. Token.Hi) xor Node.Class.Negated;
+                     end;
+                  else
+                     Matches := Class_Matches
+                       (Expression,
+                        Node,
+                        Text,
+                        Positive (Position),
+                        Effective_Case_Sensitive (Node, Options));
+                  end if;
+               when others =>
+                  Matches := False;
+            end case;
+         end Test_Node;
+      begin
+         Applied := Minimum /= 0 and then not Options.Whole_Word;
+         Found := (Status => No_Match, others => <>);
+         if not Applied then
+            return;
+         end if;
+
+         Terminal_Star_Shape (Expression, Prefix_Tail, Repeat_Node);
+         declare
+            Node : State renames Expression.States (Positive (Repeat_Node));
+         begin
+            Fast_Range :=
+              Effective_Case_Sensitive (Node, Options)
+              and then Node.Kind = Node_Class
+              and then Node.Class.First /= 0
+              and then Node.Class.Count = 1
+              and then Expression.Class_Pool (Positive (Node.Class.First)).Kind = Class_Range
+              and then not Node.Class.Negated
+              and then Expression.Class_Pool (Positive (Node.Class.First)).Hi < 16#80#;
+            if Fast_Range then
+               Range_Lo := Expression.Class_Pool (Positive (Node.Class.First)).Lo;
+               Range_Hi := Expression.Class_Pool (Positive (Node.Class.First)).Hi;
+            end if;
+         end;
+
+         if Fast_Range
+           and then Options.Abort_Callback = null
+           and then Position <= Nat (Text'Last)
+           and then Steps <= Options.Max_Steps
+           and then Nat (Text'Last) - Position + 1 <= Options.Max_Steps - Steps
+         then
+            declare
+               Native_Found     : Boolean;
+               Native_First     : Natural;
+               Native_Last      : Natural;
+               Native_Inspected : Natural;
+            begin
+               Regexp_Native_Search.Find_ASCII_Run
+                 (Text,
+                  Positive (Position),
+                  Character'Val (Range_Lo),
+                  Character'Val (Range_Hi),
+                  Positive (Minimum),
+                  Expression.Prefer_First_Match,
+                  Expression.Native_AVX2,
+                  Native_Found,
+                  Native_First,
+                  Native_Last,
+                  Native_Inspected);
+               Steps := Steps + Native_Inspected;
+               if Native_Found then
+                  Found :=
+                    (Status => Match_Ok,
+                     First => Relative_First (Text, Native_First),
+                     Last => Relative_Last (Text, Native_Last),
+                     Steps_Used => Steps);
+               else
+                  Found := (Status => No_Match, Steps_Used => Steps, others => <>);
+               end if;
+               return;
+            end;
+         end if;
+
+         while Position <= Nat (Text'Last) loop
+            if Options.Abort_Callback = null then
+               if Steps >= Options.Max_Steps then
+                  Step_Limited := True;
+               else
+                  Steps := Steps + 1;
+               end if;
+            else
+               Consume_Step (Options, Steps, Step_Limited);
+            end if;
+            if Step_Limited then
+               Found := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
+               return;
+            end if;
+            if Fast_Range
+              and then Character'Pos (Text (Positive (Position))) < 16#80#
+            then
+               Width := 1;
+               Matches := Code_Point (Character'Pos (Text (Positive (Position)))) in Range_Lo .. Range_Hi;
+            else
+               Test_Node;
+            end if;
+            if Matches then
+               if Run_Count = 0 then
+                  Run_First := Position;
+               end if;
+               Run_Count := Run_Count + 1;
+               Last := Position + Width - 1;
+               Position := Position + Width;
+
+               if Run_Count >= Minimum and then Expression.Prefer_First_Match then
+                  Found :=
+                    (Status => Match_Ok,
+                     First => Relative_First (Text, Run_First),
+                     Last => Relative_Last (Text, Last),
+                     Steps_Used => Steps);
+                  return;
+               end if;
+            else
+               if Run_Count >= Minimum then
+                  Found :=
+                    (Status => Match_Ok,
+                     First => Relative_First (Text, Run_First),
+                     Last => Relative_Last (Text, Last),
+                     Steps_Used => Steps);
+                  return;
+               end if;
+               Run_Count := 0;
+               Position := Position + Width;
+            end if;
+         end loop;
+
+         if Run_Count >= Minimum then
+            Found :=
+              (Status => Match_Ok,
+               First => Relative_First (Text, Run_First),
+               Last => Relative_Last (Text, Last),
+               Steps_Used => Steps);
+         else
+            Found := (Status => No_Match, Steps_Used => Steps, others => <>);
+         end if;
+      end Try_Find_Identical_Terminal_Run;
+
+      function Has_Single_Start_Position return Boolean is
+         Index     : State_Index := Expression.Start;
+         Inspected : Natural := 0;
+      begin
+         while Index /= No_State and then Inspected < Expression.State_Count loop
+            Inspected := Inspected + 1;
+            declare
+               Node : State renames Expression.States (Positive (Index));
+            begin
+               case Node.Kind is
+                  when Node_Capture_Start | Node_Capture_End =>
+                     Index := Node.Out_1;
+                  when Node_Start_Absolute =>
+                     return True;
+                  when Node_Start_Line =>
+                     return not Effective_Multiline_Anchors (Node, Options);
+                  when others =>
+                     return False;
+               end case;
+            end;
+         end loop;
+         return False;
+      end Has_Single_Start_Position;
+
+      Terminal_Run_Minimum : constant Natural := Identical_Terminal_Run_Minimum;
+      Fast_Applied : Boolean;
    begin
       if not Expression.Valid then
          return (Status => Invalid_Regexp, others => <>);
@@ -6057,40 +7365,107 @@ package body Regexp is
          return (Status => No_Match, others => <>);
       end if;
 
-      Start := Pos_Or_First (Nat (Text'First) + (From - 1));
-      while Start <= Nat (Text'Last) + 1 loop
-         pragma Loop_Variant (Increases => Start);
+      if Expression.Cached_Terminal_Run_ASCII
+        and then Options.Case_Sensitive
+        and then not Options.Whole_Word
+        and then Options.Abort_Callback = null
+      then
+         declare
+            Position : constant Natural := Nat (Text'First) + From - 1;
+         begin
+            if Position > Nat (Text'Last) then
+               return (Status => No_Match, others => <>);
+            elsif Nat (Text'Last) - Position + 1 <= Options.Max_Steps then
+               declare
+                  Native_Found     : Boolean;
+                  Native_First     : Natural;
+                  Native_Last      : Natural;
+                  Native_Inspected : Natural;
+               begin
+                  Regexp_Native_Search.Find_ASCII_Run
+                    (Text,
+                     Positive (Position),
+                     Expression.Cached_Terminal_Run_Low,
+                     Expression.Cached_Terminal_Run_High,
+                     Positive (Terminal_Run_Minimum),
+                     Expression.Prefer_First_Match,
+                     Expression.Native_AVX2,
+                     Native_Found,
+                     Native_First,
+                     Native_Last,
+                     Native_Inspected);
+                  if Native_Found then
+                     return
+                       (Status     => Match_Ok,
+                        First      => Relative_First (Text, Native_First),
+                        Last       => Relative_Last (Text, Native_Last),
+                        Steps_Used => Native_Inspected);
+                  else
+                     return
+                       (Status => No_Match, Steps_Used => Native_Inspected, others => <>);
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
 
-         if Total_Steps >= Options.Max_Steps then
-            return (Status => Match_Limit_Exceeded, Steps_Used => Total_Steps, others => <>);
+      Try_Find_Identical_Terminal_Run
+        (Terminal_Run_Minimum, Fast_Applied, Result);
+      if Fast_Applied then
+         return Result;
+      end if;
+
+      declare
+         --  General NFA workspaces are deliberately below the specialised
+         --  return above. Initialising the full state ceiling for every line
+         --  otherwise dominates deterministic-run searches.
+         Current_States : Active_Set := [others => False];
+         Next_States    : Active_Set := [others => False];
+         Start          : Positive := Pos_Or_First (Nat (Text'First) + (From - 1));
+         Total_Steps    : Natural := 0;
+         Remaining      : Natural;
+         Run_Options    : Match_Options := Options;
+         Single_Start   : constant Boolean := Has_Single_Start_Position;
+      begin
+         if Single_Start and then Start /= Nat (Text'First) then
+            return (Status => No_Match, others => <>);
          end if;
+         while Start <= Nat (Text'Last) + 1 loop
+            pragma Loop_Variant (Increases => Start);
 
-         Remaining := Options.Max_Steps - Total_Steps;
-         Run_Options.Max_Steps := Remaining;
-         Run_From
-           (Expression, Text, Start, False, Run_Options,
-            Current_States, Next_States, Result);
-         if Result.Steps_Used > Natural'Last - Total_Steps then
-            return (Status => Match_Limit_Exceeded, Steps_Used => Total_Steps, others => <>);
-         end if;
-         Total_Steps := Total_Steps + Result.Steps_Used;
+            if Total_Steps >= Options.Max_Steps then
+               return (Status => Match_Limit_Exceeded, Steps_Used => Total_Steps, others => <>);
+            end if;
 
-         if Result.Status = Match_Ok then
-            Result.Steps_Used := Total_Steps;
-            return Result;
-         elsif Result.Status = Match_Limit_Exceeded then
-            return (Status => Match_Limit_Exceeded, Steps_Used => Total_Steps, others => <>);
-         end if;
+            Remaining := Options.Max_Steps - Total_Steps;
+            Run_Options.Max_Steps := Remaining;
+            Run_From
+              (Expression, Text, Start, False, Run_Options,
+               Current_States, Next_States, Result);
+            if Result.Steps_Used > Natural'Last - Total_Steps then
+               return (Status => Match_Limit_Exceeded, Steps_Used => Total_Steps, others => <>);
+            end if;
+            Total_Steps := Total_Steps + Result.Steps_Used;
 
-         exit when Start > Nat (Text'Last);
-         if Expression.Compiled_Mode = UTF_8_Mode then
-            Start := Start + Step_Width (Expression, Text, Start);
-         else
-            Start := Start + 1;
-         end if;
-      end loop;
+            if Result.Status = Match_Ok then
+               Result.Steps_Used := Total_Steps;
+               return Result;
+            elsif Result.Status = Match_Limit_Exceeded then
+               return (Status => Match_Limit_Exceeded, Steps_Used => Total_Steps, others => <>);
+            end if;
 
-      return (Status => No_Match, Steps_Used => Total_Steps, others => <>);
+            exit when Single_Start;
+
+            exit when Start > Nat (Text'Last);
+            if Expression.Compiled_Mode = UTF_8_Mode then
+               Start := Start + Step_Width (Expression, Text, Start);
+            else
+               Start := Start + 1;
+            end if;
+         end loop;
+
+         return (Status => No_Match, Steps_Used => Total_Steps, others => <>);
+      end;
    end Find_From;
 
    function Find_From_Planned
@@ -6127,8 +7502,9 @@ package body Regexp is
       --  Required_Prefix is byte-oriented. Unicode simple-fold equivalents can
       --  have different UTF-8 widths (for example K and U+212A), so the byte
       --  prefilter cannot reject candidates safely in UTF-8 mode.
-      if Expression.Compiled_Mode = UTF_8_Mode
+      if (Expression.Compiled_Mode = UTF_8_Mode and then not Options.Case_Sensitive)
         or else Expression.Has_Mixed_Character_Modes
+        or else Expression.Has_Scoped_Options
       then
          return Find_From (Expression, Text, From, Options);
       end if;
@@ -7351,7 +8727,7 @@ package body Regexp is
          return;
       end if;
 
-      Found := Find_From (Cursor.Expression, Text, Cursor.From, Cursor.Options);
+      Found := Find_From_Planned (Cursor.Expression, Text, Cursor.From, Cursor.Options);
       case Found.Status is
          when Match_Ok =>
             if Found.Last < Found.First then
@@ -7387,7 +8763,8 @@ package body Regexp is
          return;
       end if;
 
-      Find_From_With_Captures (Cursor.Expression, Text, Cursor.From, Found, Captures, Count, Cursor.Options);
+      Find_From_Planned_With_Captures
+        (Cursor.Expression, Text, Cursor.From, Found, Captures, Count, Cursor.Options);
       case Found.Status is
          when Match_Ok =>
             if Found.Last < Found.First then
@@ -7977,6 +9354,35 @@ package body Regexp is
                   end if;
                   Current := Node.Out_1;
 
+               when Node_Class =>
+                  if Node.Class.Negated
+                    or else Node.Class.Count /= 1
+                    or else Node.Class.First = 0
+                  then
+                     exit;
+                  end if;
+                  declare
+                     Token : constant Class_Token :=
+                       Expression.Class_Pool (Positive (Node.Class.First));
+                  begin
+                     if Token.Kind /= Class_Range
+                       or else Token.Lo /= Token.Hi
+                       or else Token.Lo > 16#7F#
+                     then
+                        exit;
+                     end if;
+                     Append_String
+                       (Output,
+                        Last,
+                        String'(1 => Character'Val (Integer (Token.Lo))),
+                        Ok);
+                     if not Ok then
+                        Status := Copy_Output_Too_Small;
+                        return;
+                     end if;
+                     Current := Node.Out_1;
+                  end;
+
                when Node_Start_Line
                   | Node_End_Line
                   | Node_Word_Boundary
@@ -7997,6 +9403,95 @@ package body Regexp is
 
       Status := Copy_Ok;
    end Required_Prefix;
+
+   procedure Required_Literal
+     (Expression : Regexp;
+      Output     : out String;
+      Last       : out Natural;
+      Status     : out Copy_Status)
+   is
+      Current : State_Index;
+      Visited : array (Positive range 1 .. Default_Max_States) of Boolean := [others => False];
+      Run     : String (1 .. Default_Max_Pattern_Length) := [others => Character'Val (0)];
+      Best    : String (1 .. Default_Max_Pattern_Length) := [others => Character'Val (0)];
+      Run_Last  : Natural := 0;
+      Best_Last : Natural := 0;
+      Anchor_Node : State_Index;
+      Repeat_Node : State_Index;
+      Suffix_Node : State_Index;
+
+      procedure Keep_Best;
+
+      procedure Keep_Best is
+      begin
+         if Run_Last > Best_Last then
+            Best (1 .. Run_Last) := Run (1 .. Run_Last);
+            Best_Last := Run_Last;
+         end if;
+      end Keep_Best;
+   begin
+      Output := [others => Character'Val (0)];
+      Last := 0;
+      if not Expression.Valid or else Expression.Start = No_State then
+         Status := Copy_No_Match;
+         return;
+      end if;
+
+      Anchored_Star_Shape (Expression, Anchor_Node, Repeat_Node, Suffix_Node);
+      Current := (if Anchor_Node = No_State then Expression.Start else Suffix_Node);
+      while Current /= No_State and then not Visited (Positive (Current)) loop
+         Visited (Positive (Current)) := True;
+         declare
+            Node : constant State := Expression.States (Positive (Current));
+         begin
+            case Node.Kind is
+               when Node_Char =>
+                  if Run_Last = Run'Length then
+                     Status := Copy_Output_Too_Small;
+                     return;
+                  end if;
+                  Run_Last := Run_Last + 1;
+                  Run (Run_Last) := Node.Ch;
+                  Current := Node.Out_1;
+
+               when Node_Any | Node_Class | Node_Backreference =>
+                  Keep_Best;
+                  Run_Last := 0;
+                  Current := Node.Out_1;
+
+               when Node_Start_Line
+                  | Node_End_Line
+                  | Node_Start_Absolute
+                  | Node_End_Absolute
+                  | Node_End_Absolute_Optional_Newline
+                  | Node_Word_Boundary
+                  | Node_Not_Word_Boundary
+                  | Node_Capture_Start
+                  | Node_Capture_End =>
+                  Current := Node.Out_1;
+
+               when Node_Match =>
+                  Keep_Best;
+                  exit;
+
+               when others =>
+                  Keep_Best;
+                  exit;
+            end case;
+         end;
+      end loop;
+      Keep_Best;
+
+      if Best_Last > Output'Length then
+         Status := Copy_Output_Too_Small;
+      else
+         if Best_Last > 0 then
+            Output (Output'First .. Output'First + Best_Last - 1) := Best (1 .. Best_Last);
+         end if;
+         Last := Best_Last;
+         Status := Copy_Ok;
+      end if;
+   end Required_Literal;
 
    procedure Append_Fragment
      (Fragment : String;

@@ -244,6 +244,22 @@ package body Regexp_Tests.Api_Tests is
          Assert (Status = Copy_Ok, "empty required prefix status");
          Assert (Last = 0, "empty required prefix value");
 
+         Required_Prefix (Compile ("[Q]uiet").Expression, Prefix, Last, Status);
+         Assert (Status = Copy_Ok, "singleton class required prefix status");
+         Assert (Prefix (1 .. Last) = "Quiet", "singleton class required prefix value");
+
+         Required_Prefix (Compile ("[QR]uiet").Expression, Prefix, Last, Status);
+         Assert (Status = Copy_Ok, "multi-value class required prefix status");
+         Assert (Last = 0, "multi-value class has no required prefix");
+
+         Required_Literal (Compile ("[QR]uiet").Expression, Prefix, Last, Status);
+         Assert (Status = Copy_Ok, "required literal status");
+         Assert (Prefix (1 .. Last) = "uiet", "required literal after class");
+
+         Required_Literal (Compile ("cat|dog").Expression, Prefix, Last, Status);
+         Assert (Status = Copy_Ok, "branched required literal status");
+         Assert (Last = 0, "branched expression has no required literal claim");
+
          Required_Prefix (Compile ("abcdef").Expression, Prefix (1 .. 3), Last, Status);
          Assert (Status = Copy_Output_Too_Small, "required prefix too small");
       end;
@@ -267,6 +283,14 @@ package body Regexp_Tests.Api_Tests is
          Assert (Is_Whole_Line (Compile_Line ("abc").Expression), "whole-line classifier");
          Assert (Needs_Backtracking (Compile ("a|b").Expression), "backtracking classifier");
          Assert (Can_Stream_Safely (Compile ("abc").Expression), "stream safe classifier");
+         Assert
+           (not Features
+              (Compile ("abc", Character_Mode => UTF_8_Mode).Expression).Has_Scoped_Options,
+            "UTF-8 base mode is not a scoped option");
+         Assert
+           (Features
+              (Compile ("(?i:abc)", Character_Mode => UTF_8_Mode).Expression).Has_Scoped_Options,
+            "inline mode is a scoped option");
          Assert (Recommended_Strategy (Compile ("abc").Expression) = Search_Literal, "literal strategy");
          Assert (Recommended_Strategy (Compile ("^abc").Expression) = Search_Anchored, "anchored strategy");
          Assert (Recommended_Strategy (Compile ("abc\d+").Expression) = Search_Prefix, "prefix strategy");

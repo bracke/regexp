@@ -169,6 +169,8 @@ package body Regexp_Tests.Focused_Tests is
       Sharp_S : constant String := Character'Val (16#C3#) & Character'Val (16#9F#);
       Options : constant Match_Options :=
         (Case_Sensitive => False, Character_Mode => UTF_8_Mode, others => <>);
+      Cursor  : Match_Cursor;
+      Found   : Match_Result;
 
       procedure Check
         (Pattern : String;
@@ -193,6 +195,15 @@ package body Regexp_Tests.Focused_Tests is
       Check ("ss", Sharp_S, No_Match, "unicode fold remains simple");
       Check ("(?i:K)", Kelvin, Match_Ok, "unicode scoped fold");
       Check ("(K)\1", "K" & Kelvin, Match_Ok, "unicode backreference fold");
+
+      Start
+        (Cursor,
+         Compile ("K", Character_Mode => UTF_8_Mode).Expression,
+         Options => Options);
+      Next (Cursor, Kelvin, Found);
+      Assert
+        (Found.Status = Match_Ok and then Found.First = 1 and then Found.Last = 3,
+         "planned cursor preserves Unicode case folding");
 
       Assert (Contains_Uppercase (Greek_Upper), "Unicode smart-case sees Greek uppercase");
       Assert (not Contains_Uppercase (Greek_Lower), "Unicode smart-case ignores Greek lowercase");
@@ -311,6 +322,177 @@ package body Regexp_Tests.Focused_Tests is
          "Unicode scope restores byte parent");
    end Test_Scoped_Character_Modes;
 
+   procedure Test_Deterministic_Terminal_Plus
+     (T : in out AUnit.Test_Cases.Test_Case'Class)
+   is
+      pragma Unreferenced (T);
+      Compiled : constant Compile_Result := Compile ("procedure [A-Za-z_]+");
+      Other    : constant Compile_Result := Compile ("procedure [A-Za-z_]*");
+      One_Or_More : constant Compile_Result := Compile ("[0-9]+", Character_Mode => UTF_8_Mode);
+      Pair        : constant Compile_Result := Compile ("[0-9]{2,}", Character_Mode => UTF_8_Mode);
+      Bounded  : constant Compile_Result := Compile ("[0-9]{3,}", Character_Mode => UTF_8_Mode);
+      Lazy     : constant Compile_Result := Compile ("[0-9]{3,}?", Character_Mode => UTF_8_Mode);
+      Anchored : constant Compile_Result := Compile ("^a*a");
+      Anchored_Lazy : constant Compile_Result := Compile ("^a*?a");
+      Multiline : constant Compile_Result := Compile ("^ *x");
+      Anchored_Literal : constant Compile_Result := Compile ("^[[:space:]]*procedure");
+      Found    : Match_Result;
+      Literal  : String (1 .. Default_Max_Pattern_Length);
+      Literal_Last : Natural;
+      Literal_Status : Copy_Status;
+   begin
+      Assert (Compiled.Status = Compile_Ok, "terminal plus compile");
+      Assert
+        (Is_Deterministic_Terminal_Plus (Compiled.Expression),
+         "deterministic terminal plus is classified");
+      Assert
+        (not Is_Deterministic_Terminal_Plus (Other.Expression),
+         "a zero-or-more tail is not classified as one-or-more");
+      Found := Find_First (Compiled.Expression, "xprocedure Ada_2022!", Case_Sensitive_Options);
+      Assert
+        (Found.Status = Match_Ok and then Found.First = 2 and then Found.Last = 15,
+         "terminal plus fast path retains longest-match offsets");
+      Found := Find_First (Compiled.Expression, "procedure !", Case_Sensitive_Options);
+      Assert (Found.Status = No_Match, "terminal plus still requires one tail character");
+
+      Assert
+        (One_Or_More.Status = Compile_Ok
+         and then Pair.Status = Compile_Ok
+         and then Bounded.Status = Compile_Ok
+         and then Lazy.Status = Compile_Ok,
+         "terminal bounded repeats compile");
+      Assert
+        (Is_Deterministic_Terminal_Run (Bounded.Expression)
+         and then Deterministic_Terminal_Run_Overlap (Bounded.Expression) >= 3
+         and then Deterministic_Terminal_Run_Excludes
+           (Bounded.Expression, ASCII.LF, UTF_8_Options)
+         and then not Deterministic_Terminal_Run_Excludes
+           (Bounded.Expression, '7', UTF_8_Options),
+         "terminal bounded repeat exposes a sound streaming classification");
+      declare
+         Minimum   : Natural;
+         Low        : Character;
+         High       : Character;
+         Available  : Boolean;
+      begin
+         Deterministic_ASCII_Terminal_Range
+           (Bounded.Expression, Case_Sensitive_Options, Minimum, Low, High, Available);
+         Assert
+           (Available and then Minimum = 3 and then Low = '0' and then High = '9',
+            "terminal ASCII range exposes its exact vector probe metadata");
+         Deterministic_ASCII_Terminal_Range
+           (Bounded.Expression,
+            (Case_Sensitive => False, others => <>),
+            Minimum,
+            Low,
+            High,
+            Available);
+         Assert (not Available, "case-insensitive terminal ranges remain conservative");
+      end;
+      Found := Find_First
+        (Bounded.Expression,
+         Character'Val (16#C3#) & Character'Val (16#A9#) & "x12-34567z",
+         UTF_8_Options);
+      Assert
+        (Found.Status = Match_Ok and then Found.First = 7 and then Found.Last = 11,
+         "terminal bounded repeat uses byte offsets and retains the longest run");
+      Found := Find_First (Lazy.Expression, "x12345z", UTF_8_Options);
+      Assert
+        (Found.Status = Match_Ok and then Found.First = 2 and then Found.Last = 4,
+         "terminal bounded lazy repeat retains its minimum-length match");
+      Found := Find_First (Bounded.Expression, "x12-34z", UTF_8_Options);
+      Assert (Found.Status = No_Match, "terminal bounded repeat enforces its minimum");
+      Found := Find_First (Bounded.Expression, "", UTF_8_Options);
+      Assert (Found.Status = No_Match, "terminal bounded repeat handles empty input");
+      for Padding in 0 .. 31 loop
+         declare
+            Text : constant String := (1 .. Padding => 'x') & "12345z";
+         begin
+            Found := Find_First (Bounded.Expression, Text, UTF_8_Options);
+            Assert
+              (Found.Status = Match_Ok
+               and then Found.First = Padding + 1
+               and then Found.Last = Padding + 5,
+               "terminal bounded range remains exact across SIMD alignment");
+         end;
+      end loop;
+      for Padding in 0 .. 63 loop
+         declare
+            Prefix : constant String (1 .. 96 + Padding) := [others => 'x'];
+            Text   : constant String := Prefix & "12345z";
+         begin
+            Found := Find_First (One_Or_More.Expression, Text, UTF_8_Options);
+            Assert
+              (Found.Status = Match_Ok
+               and then Found.First = Prefix'Length + 1
+               and then Found.Last = Prefix'Length + 5,
+               "wide one-or-more range remains exact across vector boundaries");
+            Found := Find_First (Pair.Expression, Text, UTF_8_Options);
+            Assert
+              (Found.Status = Match_Ok
+               and then Found.First = Prefix'Length + 1
+               and then Found.Last = Prefix'Length + 5,
+               "wide two-or-more range remains exact across vector boundaries");
+            Found := Find_First (Bounded.Expression, Text, UTF_8_Options);
+            Assert
+              (Found.Status = Match_Ok
+               and then Found.First = Prefix'Length + 1
+               and then Found.Last = Prefix'Length + 5,
+               "wide terminal range remains exact across vector boundaries");
+            Found := Find_First (Lazy.Expression, Text, UTF_8_Options);
+            Assert
+              (Found.Status = Match_Ok
+               and then Found.First = Prefix'Length + 1
+               and then Found.Last = Prefix'Length + 3,
+               "wide terminal range preserves lazy vector-boundary matches");
+         end;
+      end loop;
+      for Value in Character loop
+         declare
+            Prefix : constant String (1 .. 96) := [others => Value];
+            Text   : constant String := Prefix & "12345z";
+            Expected_First : constant Positive :=
+              (if Value in '0' .. '9' then 1 else Prefix'Length + 1);
+         begin
+            Found := Find_First (One_Or_More.Expression, Text, UTF_8_Options);
+            Assert
+              (Found.Status = Match_Ok
+               and then Found.First = Expected_First
+               and then Found.Last = Prefix'Length + 5,
+               "wide digit classification is exact for every byte value");
+            Found := Find_First (Bounded.Expression, Text, UTF_8_Options);
+            Assert
+              (Found.Status = Match_Ok
+               and then Found.First = Expected_First
+               and then Found.Last = Prefix'Length + 5,
+               "wide minimum-three classification is exact for every byte value");
+         end;
+      end loop;
+
+      Found := Find_First (Anchored.Expression, "aaa", Case_Sensitive_Options);
+      Assert
+        (Found.Status = Match_Ok and then Found.First = 1 and then Found.Last = 3,
+         "anchored star executor preserves greedy overlap");
+      Found := Find_First (Anchored_Lazy.Expression, "aaa", Case_Sensitive_Options);
+      Assert
+        (Found.Status = Match_Ok and then Found.First = 1 and then Found.Last = 1,
+         "anchored star executor preserves lazy overlap");
+      Found := Find_First
+        (Multiline.Expression,
+         "no" & ASCII.LF & "  x",
+         (Case_Sensitive => True, Multiline_Anchors => True, others => <>));
+      Assert
+        (Found.Status = Match_Ok and then Found.First = 4 and then Found.Last = 6,
+         "anchored star executor preserves multiline starts");
+      Required_Literal
+        (Anchored_Literal.Expression, Literal, Literal_Last, Literal_Status);
+      Assert
+        (Is_Deterministic_Anchored_Star (Anchored_Literal.Expression)
+         and then Literal_Status = Copy_Ok
+         and then Literal (1 .. Literal_Last) = "procedure",
+         "anchored star exposes its mandatory suffix literal");
+   end Test_Deterministic_Terminal_Plus;
+
    overriding function Name (T : Test_Case) return AUnit.Message_String is
       pragma Unreferenced (T);
    begin
@@ -358,5 +540,9 @@ package body Regexp_Tests.Focused_Tests is
         (T,
          AUnit.Test_Cases.Test_Routine'(Test_Scoped_Character_Modes'Access),
          "Focused scoped character modes");
+      Register_Routine
+        (T,
+         AUnit.Test_Cases.Test_Routine'(Test_Deterministic_Terminal_Plus'Access),
+         "Focused deterministic terminal plus");
    end Register_Tests;
 end Regexp_Tests.Focused_Tests;
