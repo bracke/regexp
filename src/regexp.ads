@@ -444,6 +444,11 @@ package Regexp is
       --  Source provenance.
       Source_Length          : Natural := 0;
       --  Retained source text length.
+      Compiled_Bytes         : Natural := 0;
+      --  Logical bytes occupied by the compiled graph, retained source,
+      --  class tokens, and capture names. Fixed-capacity slack is excluded.
+      Match_Workspace_Bytes  : Natural := 0;
+      --  Conservative native matcher workspace required by this expression.
       Required_Prefix_Length : Natural := 0;
       --  Deterministic prefix length, or 0.
       Strategy               : Search_Strategy := Search_Invalid;

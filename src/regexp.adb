@@ -1,6 +1,7 @@
 with Regexp_Unicode_Case;
 with Regexp_Unicode_Properties;
 with Regexp_Native_Search;
+with System;
 
 package body Regexp is
    pragma SPARK_Mode (On);
@@ -3278,10 +3279,29 @@ package body Regexp is
       Last   : Natural;
       Status : Copy_Status;
       Result : Expression_Summary;
+      Capture_Name_Bytes : Natural := 0;
+
+      function Bytes (Bits : Natural) return Natural is
+        ((Bits + System.Storage_Unit - 1) / System.Storage_Unit);
+
+      Compiled_Bytes : constant Natural :=
+        Expression.State_Count * Bytes (State'Size)
+        + Expression.Class_Pool_Used * Bytes (Class_Token'Size)
+        + Expression.Source_Length * Bytes (Character'Size);
+      Workspace_Bytes : constant Natural :=
+        Expression.State_Count
+        * (2 * (Bytes (Boolean'Size) + Max_Captures * Bytes (Text_Range'Size))
+           + Bytes (State_Index'Size));
    begin
       if not Expression.Valid then
          return Result;
       end if;
+
+      for Index in 1 .. Expression.Capture_Count loop
+         Capture_Name_Bytes :=
+           Capture_Name_Bytes
+           + Expression.Capture_Name_Lengths (Index) * Bytes (Character'Size);
+      end loop;
 
       Required_Prefix (Expression, Prefix, Last, Status);
       Result :=
@@ -3291,6 +3311,8 @@ package body Regexp is
          Feature                => Features (Expression),
          Source_Kind            => Expression.Source_Kind,
          Source_Length          => Expression.Source_Length,
+         Compiled_Bytes         => Compiled_Bytes + Capture_Name_Bytes,
+         Match_Workspace_Bytes  => Workspace_Bytes,
          Required_Prefix_Length => (if Status = Copy_Ok then Last else 0),
          Strategy               => Recommended_Strategy (Expression));
       return Result;

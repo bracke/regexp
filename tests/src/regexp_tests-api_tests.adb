@@ -302,6 +302,12 @@ package body Regexp_Tests.Api_Tests is
             C_Status : Copy_Status;
          begin
             Assert (Sum.Valid and then Sum.Source_Kind = Source_Anchored, "expression summary source");
+            Assert
+              (Sum.Compiled_Bytes > Sum.Source_Length,
+               "expression summary reports compiled storage");
+            Assert
+              (Sum.Match_Workspace_Bytes > 0,
+               "expression summary reports matcher workspace");
             Assert (Source_Kind (Compiled.Expression) = Source_Anchored, "source kind");
             Copy_Source_Pattern (Compiled.Expression, Source, Last, C_Status);
             Assert (C_Status = Copy_Ok and then Source (1 .. Last) = "^(?:abc)$", "copy source pattern");
