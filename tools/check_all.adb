@@ -35,10 +35,11 @@ procedure Check_All is
            Dir     => Root,
            Program => Alr,
            Args    =>
-             [1 => new String'("exec"),
-              2 => new String'("--"),
-              3 => new String'("gnatls"),
-              4 => new String'("--version")],
+             GNAT.OS_Lib.Argument_List'
+               [1 => new String'("exec"),
+                2 => new String'("--"),
+                3 => new String'("gnatls"),
+                4 => new String'("--version")],
            Output  => Output,
            Quiet   => True);
 

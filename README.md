@@ -652,5 +652,4 @@ Use `Compile_Result.Status` to reject unsupported patterns before matching.
 
 ## License
 
-Dual licensed under either the MIT license or the Apache License, Version 2.0
-with LLVM Exceptions. See [`LICENSE`](LICENSE).
+Licensed under the MIT license. See [`LICENSE`](LICENSE).

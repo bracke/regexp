@@ -420,9 +420,7 @@ begin
       Quiet => False);
 
    Require_Text ("LICENSE", "MIT License");
-   Require_Text ("LICENSE", "Apache License");
-   Require_Text ("LICENSE", "LLVM Exceptions");
-   Require_Text ("alire.toml", "MIT OR Apache-2.0 WITH LLVM-exception");
+   Require_Text ("alire.toml", "licenses = ""MIT""");
 
    Require_Text ("README.md", "LICENSE");
    Require_Text ("README.md", "alr exec -- gnatprove -P regexp.gpr --level=4");
