@@ -6667,12 +6667,27 @@ is
       Result := [others => 0];
       Count := 0;
       loop
+         pragma Loop_Invariant
+           (Low in Mapping_Entries'Range
+            and then High in Mapping_Entries'Range
+            and then Low <= High);
+         pragma Loop_Variant (Decreases => High - Low);
          Mid := Low + (High - Low) / 2;
          if Mapping_Entries (Mid).Value = Value then
-            Count := Mapping_Entries (Mid).Count;
-            for Index in 1 .. Count loop
-               Result (Index) := Mapping_Data (Mapping_Entries (Mid).First + Index - 1);
-            end loop;
+            declare
+               E : constant Mapping_Entry := Mapping_Entries (Mid);
+            begin
+               --  Guard keeps the copy provably in range without
+               --  reasoning about the generated table contents.
+               if E.Count <= Max_Equivalents
+                 and then E.First - 1 <= Mapping_Data'Last - E.Count
+               then
+                  for Index in 1 .. E.Count loop
+                     Result (Index) := Mapping_Data (E.First + Index - 1);
+                  end loop;
+                  Count := E.Count;
+               end if;
+            end;
             return;
          elsif Value < Mapping_Entries (Mid).Value then
             exit when Mid = Mapping_Entries'First;
@@ -6691,6 +6706,11 @@ is
       Mid  : Positive;
    begin
       loop
+         pragma Loop_Invariant
+           (Low in Uppercase_Ranges'Range
+            and then High in Uppercase_Ranges'Range
+            and then Low <= High);
+         pragma Loop_Variant (Decreases => High - Low);
          Mid := Low + (High - Low) / 2;
          if Value < Uppercase_Ranges (Mid).First then
             exit when Mid = Uppercase_Ranges'First;

@@ -1,4 +1,4 @@
-package body Regexp_Native_Search is
+package body Regexp_Native_Search with SPARK_Mode => Off is
    function AVX2_Available return Boolean is
      (False);
 

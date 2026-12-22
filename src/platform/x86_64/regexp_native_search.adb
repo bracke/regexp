@@ -4,7 +4,7 @@ with Regexp_Native_Search_AVX2;
 with System.Machine_Code;
 with System.Storage_Elements;
 
-package body Regexp_Native_Search is
+package body Regexp_Native_Search with SPARK_Mode => Off is
    type Byte_Vector is array (Natural range 0 .. 15) of Interfaces.Integer_8;
    for Byte_Vector'Alignment use 16;
    pragma Machine_Attribute (Byte_Vector, "vector_type");

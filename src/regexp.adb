@@ -27,7 +27,8 @@ package body Regexp is
    type Active_Set is array (Positive range 1 .. Default_Max_States) of Boolean;
    type Active_List is array (Positive range 1 .. Default_Max_States) of State_Index;
 
-   procedure Populate_Shape_Cache (Expression : in out Regexp);
+   procedure Populate_Shape_Cache (Expression : in out Regexp)
+     with Always_Terminates;
 
    function Nat (Value : Integer) return Natural is
      (if Value < 0 then 0 else Natural (Value));
@@ -178,6 +179,7 @@ package body Regexp is
         and then Character'Pos (Text (Positive (Start))) in 16#80# .. 16#BF#
         and then Position - Start < 4
       loop
+         pragma Loop_Variant (Decreases => Start);
          Start := Start - 1;
       end loop;
       Decode_Utf8 (Text, Positive (Start), Point, Length, Valid);
@@ -213,6 +215,7 @@ package body Regexp is
         and then Character'Pos (Text (Positive (Start))) in 16#80# .. 16#BF#
         and then Position - Start < 4
       loop
+         pragma Loop_Variant (Decreases => Start);
          Start := Start - 1;
       end loop;
       Decode_Utf8 (Text, Positive (Start), Point, Length, Valid);
@@ -315,6 +318,7 @@ package body Regexp is
       Valid    : Boolean;
    begin
       while Position <= Nat (Text'Last) loop
+         pragma Loop_Variant (Increases => Position);
          if Mode = ASCII_Mode then
             if Text (Positive (Position)) in 'A' .. 'Z' then
                return True;
@@ -353,6 +357,34 @@ package body Regexp is
 
    function Effective_Multiline_Anchors (Node : State; Options : Match_Options) return Boolean is
      (Option_Value (Node.Modes.Multiline_Anchors, Options.Multiline_Anchors));
+
+   function Start_Anchor_Passes
+     (Node : State; Text : String; Position : Natural; Options : Match_Options;
+      Mode : Line_Break_Mode_Type) return Boolean is
+     (Position = Nat (Text'First)
+      or else (Effective_Multiline_Anchors (Node, Options)
+               and then Position > Nat (Text'First)
+               and then Position <= Nat (Text'Last) + 1
+               and then (Text (Positive (Position - 1)) = ASCII.LF
+                         or else (Mode /= LF_Line_Break
+                                  and then Text (Positive (Position - 1)) = ASCII.CR
+                                  and then (Mode = Any_Line_Break
+                                            or else Position > Nat (Text'Last)
+                                            or else Text (Positive (Position)) /= ASCII.LF)))));
+
+   function End_Anchor_Passes
+     (Node : State; Text : String; Position : Natural; Options : Match_Options;
+      Mode : Line_Break_Mode_Type) return Boolean is
+     (Position > Nat (Text'Last)
+      or else (Effective_Multiline_Anchors (Node, Options)
+               and then Position >= Nat (Text'First)
+               and then
+                 ((Text (Positive (Position)) = ASCII.LF
+                   and then (Mode /= CRLF_Line_Break
+                             or else Position = Nat (Text'First)
+                             or else Text (Positive (Position - 1)) /= ASCII.CR))
+                  or else (Text (Positive (Position)) = ASCII.CR
+                           and then Mode /= LF_Line_Break))));
 
    procedure Append_Class_Token (Class : in out Character_Class; Token : Class_Token) is
    begin
@@ -511,6 +543,29 @@ package body Regexp is
       return True;
    end Equals_No_Case;
 
+   --  Regexp_Unicode_Properties is generated (do not edit), and its Resolve
+   --  is a function with out parameters, which SPARK does not allow. This
+   --  procedure is the SPARK-visible face of that call; only its body is
+   --  outside SPARK.
+   procedure Resolve_Unicode_Property
+     (Name     : String;
+      Property : out Regexp_Unicode_Properties.Property_Id;
+      Negated  : out Boolean;
+      Good     : out Boolean)
+     with Global => null,
+          Always_Terminates;
+
+   procedure Resolve_Unicode_Property
+     (Name     : String;
+      Property : out Regexp_Unicode_Properties.Property_Id;
+      Negated  : out Boolean;
+      Good     : out Boolean)
+     with SPARK_Mode => Off
+   is
+   begin
+      Good := Regexp_Unicode_Properties.Resolve (Name, Property, Negated);
+   end Resolve_Unicode_Property;
+
    procedure Apply_Unicode_Property
      (Name  : String;
       Class : out Character_Class;
@@ -520,7 +575,7 @@ package body Regexp is
       Negated  : Boolean;
    begin
       Class := (others => <>);
-      Good := Regexp_Unicode_Properties.Resolve (Name, Property, Negated);
+      Resolve_Unicode_Property (Name, Property, Negated, Good);
       if Good then
          Add_Property (Class, Property);
          Class.Negated := Negated;
@@ -536,7 +591,7 @@ package body Regexp is
       Good    : out Boolean)
    is
       Start : Natural;
-      Name  : String (1 .. 64);
+      Name  : String (1 .. 64) := [others => ' '];
       Name_Last : Natural;
    begin
       Class := (others => <>);
@@ -575,6 +630,7 @@ package body Regexp is
 
       Name_Last := Start;
       while Name_Last <= Nat (Pattern'Last) and then Pattern (Positive (Name_Last)) /= '}' loop
+         pragma Loop_Variant (Increases => Name_Last);
          Name_Last := Name_Last + 1;
       end loop;
 
@@ -741,8 +797,10 @@ package body Regexp is
       return Boolean
    is
       --  Postfix evaluation writes an operand before reading its slot.  Do
-      --  not clear the full maximum-pattern stack for every input character.
-      Stack : array (Positive range 1 .. Max_Class_Tokens) of Boolean;
+      --  not clear the full maximum-pattern stack for every input character;
+      --  the loop invariant below carries "1 .. Last is written" instead.
+      Stack : array (Positive range 1 .. Max_Class_Tokens) of Boolean
+        with Relaxed_Initialization;
       Last  : Natural := 0;
    begin
       if Class.Count = 0 or else Class.First = 0
@@ -775,6 +833,9 @@ package body Regexp is
       end if;
 
       for Index in Class.First .. Class.First + Class.Count - 1 loop
+         pragma Loop_Invariant
+           (Last <= Stack'Last
+            and then (for all I in 1 .. Last => Stack (I)'Initialized));
          case Pool (Index).Kind is
             when Class_Range | Class_Property =>
                if Last = Stack'Last then
@@ -1256,8 +1317,11 @@ package body Regexp is
 
       procedure State_Width
         (Index : State_Index;
+         Depth : Positive;
          Value : out Natural;
          Good  : out Boolean)
+        with Subprogram_Variant => (Increases => Depth),
+             Always_Terminates
       is
          Left_Good  : Boolean;
          Right_Good : Boolean;
@@ -1267,7 +1331,9 @@ package body Regexp is
          Value := 0;
          Good := False;
 
-         if Index = No_State then
+         --  Each level marks a distinct state in Visiting, so this never
+         --  fires; it only states the bound.
+         if Index = No_State or else Depth > Default_Max_States then
             return;
          elsif Index = Match then
             Good := True;
@@ -1283,15 +1349,15 @@ package body Regexp is
          begin
             case Node.Kind is
                when Node_Char | Node_Any | Node_Class =>
-                  State_Width (Node.Out_1, Left, Left_Good);
+                  State_Width (Node.Out_1, Depth + 1, Left, Left_Good);
                   if Left_Good and then Left < Natural'Last then
                      Value := Left + 1;
                      Good := True;
                   end if;
 
                when Node_Split =>
-                  State_Width (Node.Out_1, Left, Left_Good);
-                  State_Width (Node.Out_2, Right, Right_Good);
+                  State_Width (Node.Out_1, Depth + 1, Left, Left_Good);
+                  State_Width (Node.Out_2, Depth + 1, Right, Right_Good);
                   if Left_Good and then Right_Good and then Left = Right then
                      Value := Left;
                      Good := True;
@@ -1307,7 +1373,7 @@ package body Regexp is
                   | Node_Lookbehind_Negative
                   | Node_Capture_Start
                   | Node_Capture_End =>
-                  State_Width (Node.Out_1, Value, Good);
+                  State_Width (Node.Out_1, Depth + 1, Value, Good);
 
                when others =>
                   null;
@@ -1317,7 +1383,7 @@ package body Regexp is
          Visiting (Positive (Index)) := False;
       end State_Width;
    begin
-      State_Width (Start, Width, Fixed);
+      State_Width (Start, 1, Width, Fixed);
    end Assertion_Fixed_Width;
 
    procedure Lookbehind_Fragment
@@ -1877,7 +1943,9 @@ package body Regexp is
       with Pre  => Pos >= Nat (Pattern'First)
                    and then Pos <= Nat (Pattern'Last)
                    and then Pattern'Last < Positive'Last,
-           Post => Pos >= Pos'Old and then Pos <= Nat (Pattern'Last) + 1
+           Post => Pos >= Pos'Old and then Pos <= Nat (Pattern'Last) + 1,
+           Subprogram_Variant => (Increases => Pos),
+           Always_Terminates
    is
       procedure Read_Item
         (Item   : out Character_Class;
@@ -1890,7 +1958,8 @@ package body Regexp is
                    and then Pattern'Last < Positive'Last,
            Post => Pos >= Pos'Old
                    and then Pos <= Nat (Pattern'Last) + 1
-                   and then (if Good then Pos > Pos'Old)
+                   and then (if Good then Pos > Pos'Old),
+           Always_Terminates
       is
          Matched_Posix : Boolean;
 
@@ -2267,6 +2336,627 @@ package body Regexp is
       Pos    : Natural := Nat (Pattern'First);
       Match  : State_Index;
 
+      --  Parse_Expression's branches live in the helpers below. Each helper
+      --  carries a contract, so GNATprove proves it on its own instead of
+      --  inlining it into Parse_Expression; the single inlined body needed
+      --  more memory to prove than a development machine has.
+
+      procedure Parse_Simple_Atom
+        (Modes  : Scoped_Options;
+         Mode   : Character_Mode_Type;
+         Atom   : out Fragment;
+         Status : out Compile_Status;
+         Offset : out Natural;
+         Ok     : out Boolean)
+      with Pre  => Pattern'Last < Positive'Last
+                   and then Pos >= Nat (Pattern'First)
+                   and then Pos <= Nat (Pattern'Last),
+           Post => Pos >= Pos'Old and then (if Ok then Pos > Pos'Old),
+           Always_Terminates
+      is
+         Kind  : Node_Kind;
+         Ch    : Character := Character'Val (0);
+         Class : Character_Class := (others => <>);
+      begin
+         Atom := (others => <>);
+         Status := Compile_Ok;
+         Offset := 0;
+         Ok := False;
+
+         case Pattern (Positive (Pos)) is
+            when '.' =>
+               Kind := Node_Any;
+               Advance (Pos);
+
+            when '^' =>
+               Kind := Node_Start_Line;
+               Advance (Pos);
+
+            when '$' =>
+               Kind := Node_End_Line;
+               Advance (Pos);
+
+            when '[' =>
+               declare
+                  Before_Class : constant Natural := Pos;
+                  Local_Status : Compile_Status;
+                  Local_Offset : Natural;
+                  Good         : Boolean;
+               begin
+                  Parse_Class (Pattern, Pos, Class, Local_Status, Local_Offset, Good, Mode);
+                  if not Good then
+                     Status := Local_Status;
+                     Offset := Relative_Offset (Pattern'First, Local_Offset);
+                     return;
+                  elsif Pos <= Before_Class then
+                     Status := Invalid_Quantifier;
+                     Offset := Relative_Offset (Pattern'First, Before_Class);
+                     return;
+                  end if;
+               end;
+               Kind := Node_Class;
+
+            when others =>
+               if Mode = UTF_8_Mode
+                 and then Character'Pos (Pattern (Positive (Pos))) >= 16#80#
+               then
+                  --  A multibyte literal must match a whole code point; a
+                  --  lockstep-by-codepoint automaton cannot express it as a
+                  --  sequence of byte Node_Char nodes, so emit a single-member
+                  --  class node instead.
+                  declare
+                     CP    : Code_Point;
+                     Len   : Positive;
+                     Valid : Boolean;
+                  begin
+                     Decode_Utf8 (Pattern, Positive (Pos), CP, Len, Valid);
+                     Add_Code_Range (Class, CP, CP);
+                     Pos := Pos + Len;
+                  end;
+                  Kind := Node_Class;
+               else
+                  Kind := Node_Char;
+                  Ch := Pattern (Positive (Pos));
+                  Advance (Pos);
+               end if;
+         end case;
+
+         Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
+         Ok := True;
+      end Parse_Simple_Atom;
+
+      procedure Parse_Escape
+        (Modes  : Scoped_Options;
+         Mode   : Character_Mode_Type;
+         Atom   : out Fragment;
+         Status : out Compile_Status;
+         Offset : out Natural;
+         Ok     : out Boolean)
+      with Pre  => Pattern'Last < Positive'Last
+                   and then Pos >= Nat (Pattern'First)
+                   and then Pos <= Nat (Pattern'Last),
+           Post => Pos > Pos'Old,
+           Always_Terminates
+      is
+         Kind               : Node_Kind := Node_Invalid;
+         Ch                 : Character := Character'Val (0);
+         Class              : Character_Class := (others => <>);
+         Local_Status       : Compile_Status;
+         Local_Offset       : Natural;
+         Good               : Boolean;
+         Backref_Number     : Natural;
+         Backref_Name_First : Natural;
+         Backref_Name_Last  : Natural;
+      begin
+         Atom := (others => <>);
+         Status := Compile_Ok;
+         Offset := 0;
+         Ok := False;
+
+         Advance (Pos);
+         if Pos > Nat (Pattern'Last) then
+            Status := Invalid_Escape;
+            Offset := Pattern'Length;
+            return;
+         end if;
+
+         if Pattern (Positive (Pos)) in '1' .. '9' then
+            Backref_Number := Character'Pos (Pattern (Positive (Pos))) - Character'Pos ('0');
+            if Backref_Number > Result.Expression.Capture_Count then
+               Status := Invalid_Escape;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+            Advance (Pos);
+            Backreference_Fragment
+              (Result.Expression, Positive (Backref_Number), Max_States, Modes, Mode, Atom);
+         elsif Pattern (Positive (Pos)) = 'k'
+           and then Pos + 1 <= Nat (Pattern'Last)
+           and then Pattern (Positive (Pos + 1)) = '<'
+         then
+            Backref_Name_First := Pos + 2;
+            Backref_Name_Last := Backref_Name_First;
+            while Backref_Name_Last <= Nat (Pattern'Last)
+              and then Pattern (Positive (Backref_Name_Last)) /= '>'
+            loop
+               pragma Loop_Variant (Increases => Backref_Name_Last);
+               Advance (Backref_Name_Last);
+            end loop;
+
+            if Backref_Name_First > Nat (Pattern'Last)
+              or else Backref_Name_Last > Nat (Pattern'Last)
+              or else Backref_Name_Last = Backref_Name_First
+            then
+               Status := Invalid_Escape;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+
+            Backref_Number :=
+              Capture_Name_Index
+                (Result.Expression,
+                 Pattern (Positive (Backref_Name_First) .. Positive (Backref_Name_Last - 1)));
+            if Backref_Number = 0 then
+               Status := Invalid_Escape;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+            Pos := Backref_Name_Last + 1;
+            Backreference_Fragment
+              (Result.Expression, Positive (Backref_Number), Max_States, Modes, Mode, Atom);
+         elsif Pattern (Positive (Pos)) in 'p' | 'P' then
+            Parse_Unicode_Property (Pattern, Pos, Class, Local_Status, Local_Offset, Good);
+            if not Good then
+               Status := Local_Status;
+               Offset := Relative_Offset (Pattern'First, Local_Offset);
+               return;
+            end if;
+            Kind := Node_Class;
+            Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
+         else
+            Escape_Atom (Pattern (Positive (Pos)), Mode, Kind, Ch, Class, Good);
+            if not Good then
+               Status := Invalid_Escape;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+            Advance (Pos);
+            Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
+         end if;
+         Ok := True;
+      end Parse_Escape;
+
+      --  Reads the flags of a "(?flags:" group starting at Pos. Is_Group is
+      --  set when the flags end in ':' after at least one flag; Flag_End is
+      --  then the position of that ':'.
+      procedure Parse_Group_Flags
+        (Modes      : Scoped_Options;
+         Mode       : Character_Mode_Type;
+         Flag_Modes : out Scoped_Options;
+         Flag_Mode  : out Character_Mode_Type;
+         Flag_End   : out Natural;
+         Is_Group   : out Boolean)
+      with Pre  => Pattern'Last < Positive'Last
+                   and then Pos >= Nat (Pattern'First)
+                   and then Pos + 2 <= Nat (Pattern'Last),
+           Post => (if Is_Group then Flag_End in Pos + 2 .. Nat (Pattern'Last))
+      is
+         Option_Pos : Natural := Pos + 2;
+         Negating   : Boolean := False;
+         Had_Item   : Boolean := False;
+      begin
+         Flag_Modes := Modes;
+         Flag_Mode := Mode;
+         Is_Group := False;
+
+         while Option_Pos <= Nat (Pattern'Last) loop
+            pragma Loop_Invariant (Option_Pos >= Pos + 2);
+            pragma Loop_Invariant (not Is_Group);
+            pragma Loop_Variant (Increases => Option_Pos);
+
+            case Pattern (Positive (Option_Pos)) is
+               when 'i' =>
+                  Flag_Modes.Case_Sensitive :=
+                    (if Negating then Option_On else Option_Off);
+                  Had_Item := True;
+               when 'm' =>
+                  Flag_Modes.Multiline_Anchors :=
+                    (if Negating then Option_Off else Option_On);
+                  Had_Item := True;
+               when 's' =>
+                  Flag_Modes.Dot_Matches_Newline :=
+                    (if Negating then Option_Off else Option_On);
+                  Had_Item := True;
+               when 'u' =>
+                  Flag_Mode :=
+                    (if Negating then ASCII_Mode else UTF_8_Mode);
+                  Had_Item := True;
+               when '-' =>
+                  if Negating then
+                     exit;
+                  end if;
+                  Negating := True;
+               when ':' =>
+                  Is_Group := Had_Item;
+                  exit;
+               when others =>
+                  exit;
+            end case;
+
+            Advance (Option_Pos);
+         end loop;
+
+         Flag_End := Option_Pos;
+      end Parse_Group_Flags;
+
+      --  Starts a capturing group "(" or "(?<name>" at Pos: checks and
+      --  stores the name, numbers the capture and builds its start node.
+      --  On success Pos is just past the opening delimiter.
+      procedure Begin_Capture
+        (Capture_Start  : out Fragment;
+         Capture_Number : out Natural;
+         Status         : out Compile_Status;
+         Offset         : out Natural;
+         Ok             : out Boolean)
+      with Pre  => Pattern'Last < Positive'Last
+                   and then Pos >= Nat (Pattern'First)
+                   and then Pos <= Nat (Pattern'Last),
+           Post => Pos >= Pos'Old
+                   and then (if Ok then Pos > Pos'Old and then Capture_Number >= 1)
+      is
+         Group_Start        : constant Natural := Pos;
+         Named_Capture      : Boolean := False;
+         Capture_Name_First : Natural := 0;
+         Capture_Name_Last  : Natural := 0;
+         Name_Pos           : Natural;
+      begin
+         Capture_Start := (others => <>);
+         Capture_Number := 0;
+         Status := Compile_Ok;
+         Offset := 0;
+         Ok := False;
+
+         if Pos + 3 <= Nat (Pattern'Last)
+           and then Pattern (Positive (Pos + 1)) = '?'
+           and then Pattern (Positive (Pos + 2)) = '<'
+         then
+            Named_Capture := True;
+            Capture_Name_First := Pos + 3;
+            Name_Pos := Capture_Name_First;
+            if Name_Pos > Nat (Pattern'Last)
+              or else not Is_Capture_Name_Start (Pattern (Positive (Name_Pos)))
+            then
+               Status := Invalid_Capture_Name;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+
+            while Name_Pos <= Nat (Pattern'Last)
+              and then Pattern (Positive (Name_Pos)) /= '>'
+            loop
+               pragma Loop_Invariant (Name_Pos >= Capture_Name_First);
+               pragma Loop_Variant (Increases => Name_Pos);
+
+               if Name_Pos - Capture_Name_First >= Max_Capture_Name_Length
+                 or else not Is_Capture_Name_Char (Pattern (Positive (Name_Pos)))
+               then
+                  Status := Invalid_Capture_Name;
+                  Offset := Relative_Offset (Pattern'First, Name_Pos);
+                  return;
+               end if;
+               Advance (Name_Pos);
+            end loop;
+
+            if Name_Pos > Nat (Pattern'Last) then
+               Status := Invalid_Capture_Name;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+
+            Capture_Name_Last := Name_Pos - 1;
+            if Has_Capture_Name
+                (Result.Expression, Pattern (Positive (Capture_Name_First) .. Positive (Capture_Name_Last)))
+            then
+               Status := Duplicate_Capture_Name;
+               Offset := Relative_Offset (Pattern'First, Capture_Name_First);
+               return;
+            end if;
+            Pos := Name_Pos + 1;
+         else
+            Advance (Pos);
+         end if;
+
+         if Result.Expression.Capture_Count = Max_Captures then
+            Status := Too_Many_Captures;
+            Offset := Relative_Offset (Pattern'First, Group_Start);
+            return;
+         elsif Result.Expression.Has_Atomic then
+            Status := Unsupported_Syntax;
+            Offset := Relative_Offset (Pattern'First, Group_Start);
+            return;
+         end if;
+
+         Result.Expression.Capture_Count := Result.Expression.Capture_Count + 1;
+         Capture_Number := Result.Expression.Capture_Count;
+         if Named_Capture then
+            Store_Capture_Name
+              (Result.Expression,
+               Positive (Capture_Number),
+               Pattern (Positive (Capture_Name_First) .. Positive (Capture_Name_Last)));
+         end if;
+         Capture_Fragment
+           (Result.Expression,
+            Node_Capture_Start,
+            Positive (Capture_Number),
+            Max_States,
+            Capture_Start);
+         if Capture_Start.Start = No_State then
+            Status := Too_Many_States;
+            Offset := Relative_Offset (Pattern'First, Pos);
+            return;
+         end if;
+         Ok := True;
+      end Begin_Capture;
+
+      --  Closes a capturing group: appends its end node and joins
+      --  Capture_Start, the group body Inner and the end node into
+      --  Capture_Start.
+      procedure Finish_Capture
+        (Capture_Number : Positive;
+         Capture_Start  : in out Fragment;
+         Inner          : Fragment;
+         Status         : out Compile_Status;
+         Offset         : out Natural;
+         Ok             : out Boolean)
+      with Pre => Pattern'Last < Positive'Last
+      is
+         Capture_End : Fragment;
+         Good        : Boolean;
+      begin
+         Status := Compile_Ok;
+         Offset := 0;
+         Ok := False;
+
+         Capture_Fragment
+           (Result.Expression,
+            Node_Capture_End,
+            Capture_Number,
+            Max_States,
+            Capture_End);
+         if Capture_End.Start = No_State then
+            Status := Too_Many_States;
+            Offset := Relative_Offset (Pattern'First, Pos);
+            return;
+         end if;
+
+         Concat (Result.Expression, Capture_Start, Inner, Good);
+         if Good then
+            Concat (Result.Expression, Capture_Start, Capture_End, Good);
+         end if;
+         if not Good then
+            Status := Too_Many_States;
+            Offset := Relative_Offset (Pattern'First, Pos);
+            return;
+         end if;
+         Ok := True;
+      end Finish_Capture;
+
+      --  Wraps the body of an atomic group "(?>" in its atomic node.
+      procedure Finish_Atomic
+        (Atom             : in out Fragment;
+         Atom_First_State : Positive;
+         Group_Start      : Natural;
+         Status           : out Compile_Status;
+         Offset           : out Natural;
+         Ok               : out Boolean)
+      with Pre => Pattern'Last < Positive'Last
+      is
+         Wrapped : Fragment;
+      begin
+         Status := Compile_Ok;
+         Offset := 0;
+         Ok := False;
+
+         if not Atomic_Subpattern_Supported
+             (Result.Expression, Atom_First_State, Result.Expression.State_Count)
+         then
+            Status := Unsupported_Syntax;
+            Offset := Relative_Offset (Pattern'First, Group_Start);
+            return;
+         end if;
+
+         Atomic_Fragment (Result.Expression, Atom, Max_States, Wrapped);
+         Atom := Wrapped;
+         if Atom.Start = No_State then
+            Status := Too_Many_States;
+            Offset := Relative_Offset (Pattern'First, Pos);
+            return;
+         end if;
+         Ok := True;
+      end Finish_Atomic;
+
+      --  Wraps the body Inner of a lookahead (Behind = False) or lookbehind
+      --  (Behind = True) group in its assertion node.
+      procedure Finish_Lookaround
+        (Behind      : Boolean;
+         Is_Positive : Boolean;
+         Inner       : Fragment;
+         Group_Start : Natural;
+         Atom        : out Fragment;
+         Status      : out Compile_Status;
+         Offset      : out Natural;
+         Ok          : out Boolean)
+      with Pre => Pattern'Last < Positive'Last,
+           Always_Terminates
+      is
+         Fixed : Boolean;
+      begin
+         Status := Compile_Ok;
+         Offset := 0;
+         Ok := False;
+
+         if Behind then
+            Lookbehind_Fragment
+              (Result.Expression, Is_Positive, Inner, Max_States, Atom, Fixed);
+            if Atom.Start = No_State then
+               Status := (if Fixed then Too_Many_States else Unsupported_Syntax);
+               Offset := Relative_Offset (Pattern'First, Group_Start);
+               return;
+            end if;
+         else
+            Lookahead_Fragment
+              (Result.Expression, Is_Positive, Inner, Max_States, Atom);
+            if Atom.Start = No_State then
+               Status := Too_Many_States;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+         end if;
+         Ok := True;
+      end Finish_Lookaround;
+
+      --  Applies any quantifier ("*", "+", "?" or "{m,n}", optionally lazy
+      --  or possessive) that follows the atom just parsed.
+      procedure Apply_Quantifiers
+        (Atom             : in out Fragment;
+         Atom_First_State : Positive;
+         Status           : out Compile_Status;
+         Offset           : out Natural;
+         Ok               : out Boolean)
+      with Pre  => Pattern'Last < Positive'Last
+                   and then Pos >= Nat (Pattern'First),
+           Post => Pos >= Pos'Old
+      is
+         Atom_Last_State : constant Natural := Result.Expression.State_Count;
+         Minimum         : Natural;
+         Maximum         : Natural;
+         Unbounded       : Boolean;
+         Local_Status    : Compile_Status;
+         Local_Offset    : Natural;
+         Good            : Boolean;
+         Quantified      : Fragment;
+         Repeated        : Fragment;
+      begin
+         Status := Compile_Ok;
+         Offset := 0;
+         Ok := False;
+
+         if Pos >= Positive'First
+           and then Pos <= Nat (Pattern'Last)
+           and then Pattern (Positive (Pos)) = '{'
+         then
+            Parse_Bounded_Repeat (Pattern, Pos, Minimum, Maximum, Unbounded, Local_Status, Local_Offset, Good);
+            if not Good then
+               Status := Local_Status;
+               Offset := Relative_Offset (Pattern'First, Local_Offset);
+               return;
+            end if;
+
+            Build_Fragment_Bounded_Repeat
+              (Result.Expression,
+               Atom,
+               Atom_First_State,
+               Atom_Last_State,
+               Minimum,
+               Maximum,
+               Unbounded,
+               Max_States,
+               Repeated,
+               Good);
+            if not Good then
+               Status := Too_Many_States;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+            Atom := Repeated;
+            if Pos >= Positive'First
+              and then Pos <= Nat (Pattern'Last)
+              and then Pattern (Positive (Pos)) = '?'
+            then
+               Result.Expression.Prefer_First_Match := True;
+               Advance (Pos);
+            elsif Pos >= Positive'First
+              and then Pos <= Nat (Pattern'Last)
+              and then Pattern (Positive (Pos)) = '+'
+            then
+               Advance (Pos);
+               if not Atomic_Subpattern_Supported
+                   (Result.Expression, Atom_First_State, Result.Expression.State_Count)
+                 or else Result.Expression.Capture_Count /= 0
+               then
+                  Status := Unsupported_Syntax;
+                  Offset := Relative_Offset (Pattern'First, Pos - 1);
+                  return;
+               end if;
+               Atomic_Fragment (Result.Expression, Atom, Max_States, Quantified);
+               if Quantified.Start = No_State then
+                  Status := Too_Many_States;
+                  Offset := Relative_Offset (Pattern'First, Pos - 1);
+                  return;
+               end if;
+               Atom := Quantified;
+            end if;
+
+            if Pos >= Positive'First
+              and then Pos <= Nat (Pattern'Last)
+              and then Pattern (Positive (Pos)) in '*' | '+' | '?' | '{'
+            then
+               Status := Invalid_Quantifier;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+         elsif Pos >= Positive'First
+           and then Pos <= Nat (Pattern'Last)
+           and then Pattern (Positive (Pos)) in '*' | '+' | '?'
+         then
+            Quantify (Result.Expression, Atom, Pattern (Positive (Pos)), Max_States, Good, Quantified);
+            Atom := Quantified;
+            if not Good then
+               Status := Too_Many_States;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+            Advance (Pos);
+            if Pos >= Positive'First
+              and then Pos <= Nat (Pattern'Last)
+              and then Pattern (Positive (Pos)) = '?'
+            then
+               Result.Expression.Prefer_First_Match := True;
+               Advance (Pos);
+            elsif Pos >= Positive'First
+              and then Pos <= Nat (Pattern'Last)
+              and then Pattern (Positive (Pos)) = '+'
+            then
+               Advance (Pos);
+               if not Atomic_Subpattern_Supported
+                   (Result.Expression, Atom_First_State, Result.Expression.State_Count)
+                 or else Result.Expression.Capture_Count /= 0
+               then
+                  Status := Unsupported_Syntax;
+                  Offset := Relative_Offset (Pattern'First, Pos - 1);
+                  return;
+               end if;
+               Atomic_Fragment (Result.Expression, Atom, Max_States, Repeated);
+               if Repeated.Start = No_State then
+                  Status := Too_Many_States;
+                  Offset := Relative_Offset (Pattern'First, Pos - 1);
+                  return;
+               end if;
+               Atom := Repeated;
+            end if;
+
+            if Pos >= Positive'First
+              and then Pos <= Nat (Pattern'Last)
+              and then Pattern (Positive (Pos)) in '*' | '+' | '?' | '{'
+            then
+               Status := Invalid_Quantifier;
+               Offset := Relative_Offset (Pattern'First, Pos);
+               return;
+            end if;
+         end if;
+         Ok := True;
+      end Apply_Quantifiers;
+
       procedure Parse_Expression
         (Stop_At_Close : Boolean;
          Modes         : Scoped_Options;
@@ -2276,6 +2966,11 @@ package body Regexp is
          Status        : out Compile_Status;
          Offset        : out Natural;
          Good          : out Boolean)
+      with Pre                => Pattern'Last < Positive'Last
+                                 and then Pos >= Nat (Pattern'First),
+           Post               => Pos >= Pos'Old,
+           Subprogram_Variant => (Increases => Pos),
+           Always_Terminates
       is
          Have_Frag        : Boolean := False;
          Have_Alternative : Boolean := False;
@@ -2283,42 +2978,20 @@ package body Regexp is
          Alternatives     : Fragment;
          Atom             : Fragment;
          Atom_First_State : Positive := 1;
-         Atom_Last_State  : Natural := 0;
-         Kind             : Node_Kind := Node_Invalid;
-         Ch               : Character;
-         Class            : Character_Class;
-         Local_Status     : Compile_Status;
-         Local_Offset     : Natural;
          Ok               : Boolean;
-         Quantified       : Fragment;
-         Repeated         : Fragment;
          Parsed_Atom      : Boolean;
-         Minimum          : Natural;
-         Maximum          : Natural;
-         Unbounded        : Boolean;
          Group_Closed     : Boolean;
          Capture_Start    : Fragment;
-         Capture_End      : Fragment;
          Capture_Number   : Natural;
-         Capture_Name_First : Natural;
-         Capture_Name_Last  : Natural;
-         Name_Pos          : Natural;
-         Named_Capture     : Boolean;
-         Group_Start       : Natural;
-         Lookahead_Atom    : Fragment;
-         Lookbehind_Fixed  : Boolean;
+         Group_Start      : Natural;
+         Lookahead_Atom   : Fragment;
          Saved_Capture_Count : Natural;
          Saved_Capture_Names : Capture_Name_Array;
          Saved_Capture_Name_Lengths : Capture_Name_Length_Array;
          Option_Pos       : Natural;
          Option_Modes     : Scoped_Options;
          Option_Character_Mode : Character_Mode_Type;
-         Option_Negating  : Boolean;
-         Option_Had_Item  : Boolean;
          Option_Is_Group  : Boolean;
-         Backref_Number   : Natural;
-         Backref_Name_First : Natural;
-         Backref_Name_Last  : Natural;
       begin
          Expr := (others => <>);
          Closing_Found := False;
@@ -2330,15 +3003,11 @@ package body Regexp is
             pragma Loop_Invariant (Pos >= Nat (Pattern'First));
             pragma Loop_Invariant (Pos >= Positive'First);
             pragma Loop_Invariant (Pos <= Nat (Pattern'Last));
+            pragma Loop_Invariant (Pos >= Pos'Loop_Entry);
             pragma Loop_Variant (Increases => Pos);
 
-            Ch := Character'Val (0);
-            Class := (others => <>);
             Parsed_Atom := True;
             Atom_First_State := Result.Expression.State_Count + 1;
-            Named_Capture := False;
-            Capture_Name_First := 0;
-            Capture_Name_Last := 0;
 
             case Pattern (Positive (Pos)) is
                when ')' =>
@@ -2415,19 +3084,10 @@ package body Regexp is
                         Status := Unsupported_Syntax;
                         Offset := Pattern'Length;
                         return;
-                     elsif not Atomic_Subpattern_Supported
-                         (Result.Expression, Atom_First_State, Result.Expression.State_Count)
-                     then
-                        Status := Unsupported_Syntax;
-                        Offset := Relative_Offset (Pattern'First, Group_Start);
-                        return;
                      end if;
 
-                     Atomic_Fragment (Result.Expression, Atom, Max_States, Quantified);
-                     Atom := Quantified;
-                     if Atom.Start = No_State then
-                        Status := Too_Many_States;
-                        Offset := Relative_Offset (Pattern'First, Pos);
+                     Finish_Atomic (Atom, Atom_First_State, Group_Start, Status, Offset, Ok);
+                     if not Ok then
                         return;
                      end if;
                   elsif Pos + 2 <= Nat (Pattern'Last)
@@ -2454,15 +3114,10 @@ package body Regexp is
                         Result.Expression.Capture_Names := Saved_Capture_Names;
                         Result.Expression.Capture_Name_Lengths := Saved_Capture_Name_Lengths;
 
-                        Lookahead_Fragment
-                          (Result.Expression,
-                           Is_Positive,
-                           Lookahead_Atom,
-                           Max_States,
-                           Atom);
-                        if Atom.Start = No_State then
-                           Status := Too_Many_States;
-                           Offset := Relative_Offset (Pattern'First, Pos);
+                        Finish_Lookaround
+                          (False, Is_Positive, Lookahead_Atom, Group_Start,
+                           Atom, Status, Offset, Ok);
+                        if not Ok then
                            return;
                         end if;
                      end;
@@ -2491,16 +3146,10 @@ package body Regexp is
                         Result.Expression.Capture_Names := Saved_Capture_Names;
                         Result.Expression.Capture_Name_Lengths := Saved_Capture_Name_Lengths;
 
-                        Lookbehind_Fragment
-                          (Result.Expression,
-                           Is_Positive,
-                           Lookahead_Atom,
-                           Max_States,
-                           Atom,
-                           Lookbehind_Fixed);
-                        if Atom.Start = No_State then
-                           Status := (if Lookbehind_Fixed then Too_Many_States else Unsupported_Syntax);
-                           Offset := Relative_Offset (Pattern'First, Group_Start);
+                        Finish_Lookaround
+                          (True, Is_Positive, Lookahead_Atom, Group_Start,
+                           Atom, Status, Offset, Ok);
+                        if not Ok then
                            return;
                         end if;
                      end;
@@ -2508,50 +3157,9 @@ package body Regexp is
                     and then Pattern (Positive (Pos + 1)) = '?'
                     and then Pattern (Positive (Pos + 2)) in 'i' | 'm' | 's' | 'u' | '-'
                   then
-                     Option_Pos := Pos + 2;
-                     Option_Modes := Modes;
-                     Option_Character_Mode := Mode;
-                     Option_Negating := False;
-                     Option_Had_Item := False;
-                     Option_Is_Group := False;
-
-                     while Option_Pos <= Nat (Pattern'Last) loop
-                        pragma Loop_Invariant (Option_Pos >= Nat (Pattern'First));
-                        pragma Loop_Invariant (Option_Pos <= Nat (Pattern'Last) + 1);
-                        pragma Loop_Variant (Increases => Option_Pos);
-
-                        case Pattern (Positive (Option_Pos)) is
-                           when 'i' =>
-                              Option_Modes.Case_Sensitive :=
-                                (if Option_Negating then Option_On else Option_Off);
-                              Option_Had_Item := True;
-                           when 'm' =>
-                              Option_Modes.Multiline_Anchors :=
-                                (if Option_Negating then Option_Off else Option_On);
-                              Option_Had_Item := True;
-                           when 's' =>
-                              Option_Modes.Dot_Matches_Newline :=
-                                (if Option_Negating then Option_Off else Option_On);
-                              Option_Had_Item := True;
-                           when 'u' =>
-                              Option_Character_Mode :=
-                                (if Option_Negating then ASCII_Mode else UTF_8_Mode);
-                              Option_Had_Item := True;
-                           when '-' =>
-                              if Option_Negating then
-                                 exit;
-                              end if;
-                              Option_Negating := True;
-                           when ':' =>
-                              Option_Is_Group := Option_Had_Item;
-                              exit;
-                           when others =>
-                              exit;
-                        end case;
-
-                        Advance (Option_Pos);
-                     end loop;
-
+                     Parse_Group_Flags
+                       (Modes, Mode, Option_Modes, Option_Character_Mode,
+                        Option_Pos, Option_Is_Group);
                      if not Option_Is_Group then
                         Status := Unsupported_Syntax;
                         Offset := Relative_Offset (Pattern'First, Group_Start);
@@ -2570,82 +3178,8 @@ package body Regexp is
                         return;
                      end if;
                   else
-                     if Pos + 3 <= Nat (Pattern'Last)
-                       and then Pattern (Positive (Pos + 1)) = '?'
-                       and then Pattern (Positive (Pos + 2)) = '<'
-                     then
-                        Named_Capture := True;
-                        Capture_Name_First := Pos + 3;
-                        Name_Pos := Capture_Name_First;
-                        if Name_Pos > Nat (Pattern'Last)
-                          or else not Is_Capture_Name_Start (Pattern (Positive (Name_Pos)))
-                        then
-                           Status := Invalid_Capture_Name;
-                           Offset := Relative_Offset (Pattern'First, Pos);
-                           return;
-                        end if;
-
-                        while Name_Pos <= Nat (Pattern'Last)
-                          and then Pattern (Positive (Name_Pos)) /= '>'
-                        loop
-                           pragma Loop_Variant (Increases => Name_Pos);
-
-                           if Name_Pos - Capture_Name_First >= Max_Capture_Name_Length
-                             or else not Is_Capture_Name_Char (Pattern (Positive (Name_Pos)))
-                           then
-                              Status := Invalid_Capture_Name;
-                              Offset := Relative_Offset (Pattern'First, Name_Pos);
-                              return;
-                           end if;
-                           Advance (Name_Pos);
-                        end loop;
-
-                        if Name_Pos > Nat (Pattern'Last) then
-                           Status := Invalid_Capture_Name;
-                           Offset := Relative_Offset (Pattern'First, Pos);
-                           return;
-                        end if;
-
-                        Capture_Name_Last := Name_Pos - 1;
-                        if Has_Capture_Name
-                            (Result.Expression, Pattern (Positive (Capture_Name_First) .. Positive (Capture_Name_Last)))
-                        then
-                           Status := Duplicate_Capture_Name;
-                           Offset := Relative_Offset (Pattern'First, Capture_Name_First);
-                           return;
-                        end if;
-                        Pos := Name_Pos + 1;
-                     else
-                        Advance (Pos);
-                     end if;
-
-                     if Result.Expression.Capture_Count = Max_Captures then
-                        Status := Too_Many_Captures;
-                        Offset := Relative_Offset (Pattern'First, Group_Start);
-                        return;
-                     elsif Result.Expression.Has_Atomic then
-                        Status := Unsupported_Syntax;
-                        Offset := Relative_Offset (Pattern'First, Group_Start);
-                        return;
-                     end if;
-
-                     Result.Expression.Capture_Count := Result.Expression.Capture_Count + 1;
-                     Capture_Number := Result.Expression.Capture_Count;
-                     if Named_Capture then
-                        Store_Capture_Name
-                          (Result.Expression,
-                           Positive (Capture_Number),
-                           Pattern (Positive (Capture_Name_First) .. Positive (Capture_Name_Last)));
-                     end if;
-                     Capture_Fragment
-                       (Result.Expression,
-                        Node_Capture_Start,
-                        Positive (Capture_Number),
-                        Max_States,
-                        Capture_Start);
-                     if Capture_Start.Start = No_State then
-                        Status := Too_Many_States;
-                        Offset := Relative_Offset (Pattern'First, Pos);
+                     Begin_Capture (Capture_Start, Capture_Number, Status, Offset, Ok);
+                     if not Ok then
                         return;
                      end if;
 
@@ -2658,25 +3192,9 @@ package body Regexp is
                         return;
                      end if;
 
-                     Capture_Fragment
-                       (Result.Expression,
-                        Node_Capture_End,
-                        Positive (Capture_Number),
-                        Max_States,
-                        Capture_End);
-                     if Capture_End.Start = No_State then
-                        Status := Too_Many_States;
-                        Offset := Relative_Offset (Pattern'First, Pos);
-                        return;
-                     end if;
-
-                     Concat (Result.Expression, Capture_Start, Atom, Ok);
-                     if Ok then
-                        Concat (Result.Expression, Capture_Start, Capture_End, Ok);
-                     end if;
+                     Finish_Capture
+                       (Positive (Capture_Number), Capture_Start, Atom, Status, Offset, Ok);
                      if not Ok then
-                        Status := Too_Many_States;
-                        Offset := Relative_Offset (Pattern'First, Pos);
                         return;
                      end if;
                      Atom := Capture_Start;
@@ -2687,135 +3205,16 @@ package body Regexp is
                   Offset := Relative_Offset (Pattern'First, Pos);
                   return;
 
-               when '.' =>
-                  Kind := Node_Any;
-                  Advance (Pos);
-                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
-
-               when '^' =>
-                  Kind := Node_Start_Line;
-                  Advance (Pos);
-                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
-
-               when '$' =>
-                  Kind := Node_End_Line;
-                  Advance (Pos);
-                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
-
-               when '[' =>
-                  declare
-                     Before_Class : constant Natural := Pos;
-                  begin
-                     Parse_Class (Pattern, Pos, Class, Local_Status, Local_Offset, Ok, Mode);
-                     if not Ok then
-                        Status := Local_Status;
-                        Offset := Relative_Offset (Pattern'First, Local_Offset);
-                        return;
-                     elsif Pos <= Before_Class then
-                        Status := Invalid_Quantifier;
-                        Offset := Relative_Offset (Pattern'First, Before_Class);
-                        return;
-                     end if;
-                  end;
-                  Kind := Node_Class;
-                  Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
-
                when '\' =>
-                  Advance (Pos);
-                  if Pos > Nat (Pattern'Last) then
-                     Status := Invalid_Escape;
-                     Offset := Pattern'Length;
+                  Parse_Escape (Modes, Mode, Atom, Status, Offset, Ok);
+                  if not Ok then
                      return;
-                  end if;
-                  if Pattern (Positive (Pos)) in '1' .. '9' then
-                     Backref_Number := Character'Pos (Pattern (Positive (Pos))) - Character'Pos ('0');
-                     if Backref_Number > Result.Expression.Capture_Count then
-                        Status := Invalid_Escape;
-                        Offset := Relative_Offset (Pattern'First, Pos);
-                        return;
-                     end if;
-                     Advance (Pos);
-                     Backreference_Fragment
-                       (Result.Expression, Positive (Backref_Number), Max_States, Modes, Mode, Atom);
-                  elsif Pattern (Positive (Pos)) = 'k'
-                    and then Pos + 1 <= Nat (Pattern'Last)
-                    and then Pattern (Positive (Pos + 1)) = '<'
-                  then
-                     Backref_Name_First := Pos + 2;
-                     Backref_Name_Last := Backref_Name_First;
-                     while Backref_Name_Last <= Nat (Pattern'Last)
-                       and then Pattern (Positive (Backref_Name_Last)) /= '>'
-                     loop
-                        pragma Loop_Variant (Increases => Backref_Name_Last);
-                        Advance (Backref_Name_Last);
-                     end loop;
-
-                     if Backref_Name_First > Nat (Pattern'Last)
-                       or else Backref_Name_Last > Nat (Pattern'Last)
-                       or else Backref_Name_Last = Backref_Name_First
-                     then
-                        Status := Invalid_Escape;
-                        Offset := Relative_Offset (Pattern'First, Pos);
-                        return;
-                     end if;
-
-                     Backref_Number :=
-                       Capture_Name_Index
-                         (Result.Expression,
-                          Pattern (Positive (Backref_Name_First) .. Positive (Backref_Name_Last - 1)));
-                     if Backref_Number = 0 then
-                        Status := Invalid_Escape;
-                        Offset := Relative_Offset (Pattern'First, Pos);
-                        return;
-                     end if;
-                     Pos := Backref_Name_Last + 1;
-                     Backreference_Fragment
-                       (Result.Expression, Positive (Backref_Number), Max_States, Modes, Mode, Atom);
-                  elsif Pattern (Positive (Pos)) in 'p' | 'P' then
-                     Parse_Unicode_Property (Pattern, Pos, Class, Local_Status, Local_Offset, Ok);
-                     if not Ok then
-                        Status := Local_Status;
-                        Offset := Relative_Offset (Pattern'First, Local_Offset);
-                        return;
-                     end if;
-                     Kind := Node_Class;
-                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
-                  else
-                     Escape_Atom (Pattern (Positive (Pos)), Mode, Kind, Ch, Class, Ok);
-                     if not Ok then
-                        Status := Invalid_Escape;
-                        Offset := Relative_Offset (Pattern'First, Pos);
-                        return;
-                     end if;
-                     Advance (Pos);
-                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
                   end if;
 
                when others =>
-                  if Mode = UTF_8_Mode
-                    and then Character'Pos (Pattern (Positive (Pos))) >= 16#80#
-                  then
-                     --  A multibyte literal must match a whole code point; a
-                     --  lockstep-by-codepoint automaton cannot express it as a
-                     --  sequence of byte Node_Char nodes, so emit a single-member
-                     --  class node instead.
-                     declare
-                        CP  : Code_Point;
-                        Len : Positive;
-                        Valid : Boolean;
-                     begin
-                        Decode_Utf8 (Pattern, Positive (Pos), CP, Len, Valid);
-                        Class := (others => <>);
-                        Add_Code_Range (Class, CP, CP);
-                        Pos := Pos + Len;
-                        Atom_Fragment
-                          (Result.Expression, Node_Class, Max_States, Atom, Ch, Class, Modes, Mode);
-                     end;
-                  else
-                     Kind := Node_Char;
-                     Ch := Pattern (Positive (Pos));
-                     Advance (Pos);
-                     Atom_Fragment (Result.Expression, Kind, Max_States, Atom, Ch, Class, Modes, Mode);
+                  Parse_Simple_Atom (Modes, Mode, Atom, Status, Offset, Ok);
+                  if not Ok then
+                     return;
                   end if;
             end case;
 
@@ -2826,120 +3225,9 @@ package body Regexp is
                   return;
                end if;
 
-               Atom_Last_State := Result.Expression.State_Count;
-
-               if Pos >= Positive'First
-                 and then Pos <= Nat (Pattern'Last)
-                 and then Pattern (Positive (Pos)) = '{'
-               then
-                  Parse_Bounded_Repeat (Pattern, Pos, Minimum, Maximum, Unbounded, Local_Status, Local_Offset, Ok);
-                  if not Ok then
-                     Status := Local_Status;
-                     Offset := Relative_Offset (Pattern'First, Local_Offset);
-                     return;
-                  end if;
-
-                  Build_Fragment_Bounded_Repeat
-                    (Result.Expression,
-                     Atom,
-                     Atom_First_State,
-                     Atom_Last_State,
-                     Minimum,
-                     Maximum,
-                     Unbounded,
-                     Max_States,
-                     Repeated,
-                     Ok);
-                  if not Ok then
-                     Status := Too_Many_States;
-                     Offset := Relative_Offset (Pattern'First, Pos);
-                     return;
-                  end if;
-                  Atom := Repeated;
-                  if Pos >= Positive'First
-                    and then Pos <= Nat (Pattern'Last)
-                    and then Pattern (Positive (Pos)) = '?'
-                  then
-                     Result.Expression.Prefer_First_Match := True;
-                     Advance (Pos);
-                  elsif Pos >= Positive'First
-                    and then Pos <= Nat (Pattern'Last)
-                    and then Pattern (Positive (Pos)) = '+'
-                  then
-                     Advance (Pos);
-                     if not Atomic_Subpattern_Supported
-                         (Result.Expression, Atom_First_State, Result.Expression.State_Count)
-                       or else Result.Expression.Capture_Count /= 0
-                     then
-                        Status := Unsupported_Syntax;
-                        Offset := Relative_Offset (Pattern'First, Pos - 1);
-                        return;
-                     end if;
-                     Atomic_Fragment (Result.Expression, Atom, Max_States, Quantified);
-                     if Quantified.Start = No_State then
-                        Status := Too_Many_States;
-                        Offset := Relative_Offset (Pattern'First, Pos - 1);
-                        return;
-                     end if;
-                     Atom := Quantified;
-                  end if;
-
-                  if Pos >= Positive'First
-                    and then Pos <= Nat (Pattern'Last)
-                    and then Pattern (Positive (Pos)) in '*' | '+' | '?' | '{'
-                  then
-                     Status := Invalid_Quantifier;
-                     Offset := Relative_Offset (Pattern'First, Pos);
-                     return;
-                  end if;
-               elsif Pos >= Positive'First
-                 and then Pos <= Nat (Pattern'Last)
-                 and then Pattern (Positive (Pos)) in '*' | '+' | '?'
-               then
-                  Quantify (Result.Expression, Atom, Pattern (Positive (Pos)), Max_States, Ok, Quantified);
-                  Atom := Quantified;
-                  if not Ok then
-                     Status := Too_Many_States;
-                     Offset := Relative_Offset (Pattern'First, Pos);
-                     return;
-                  end if;
-                  Advance (Pos);
-                  if Pos >= Positive'First
-                    and then Pos <= Nat (Pattern'Last)
-                    and then Pattern (Positive (Pos)) = '?'
-                  then
-                     Result.Expression.Prefer_First_Match := True;
-                     Advance (Pos);
-                  elsif Pos >= Positive'First
-                    and then Pos <= Nat (Pattern'Last)
-                    and then Pattern (Positive (Pos)) = '+'
-                  then
-                     Advance (Pos);
-                     if not Atomic_Subpattern_Supported
-                         (Result.Expression, Atom_First_State, Result.Expression.State_Count)
-                       or else Result.Expression.Capture_Count /= 0
-                     then
-                        Status := Unsupported_Syntax;
-                        Offset := Relative_Offset (Pattern'First, Pos - 1);
-                        return;
-                     end if;
-                     Atomic_Fragment (Result.Expression, Atom, Max_States, Repeated);
-                     if Repeated.Start = No_State then
-                        Status := Too_Many_States;
-                        Offset := Relative_Offset (Pattern'First, Pos - 1);
-                        return;
-                     end if;
-                     Atom := Repeated;
-                  end if;
-
-                  if Pos >= Positive'First
-                    and then Pos <= Nat (Pattern'Last)
-                    and then Pattern (Positive (Pos)) in '*' | '+' | '?' | '{'
-                  then
-                     Status := Invalid_Quantifier;
-                     Offset := Relative_Offset (Pattern'First, Pos);
-                     return;
-                  end if;
+               Apply_Quantifiers (Atom, Atom_First_State, Status, Offset, Ok);
+               if not Ok then
+                  return;
                end if;
 
                if Have_Frag then
@@ -3095,6 +3383,7 @@ package body Regexp is
 
       Enqueue (Expression.Start);
       while Head <= Tail loop
+         pragma Loop_Variant (Increases => Head);
          declare
             Node : constant State := Expression.States (Positive (Pending (Head)));
          begin
@@ -3587,6 +3876,7 @@ package body Regexp is
       Target := Nat (Text'First) + Offset - 1;
       Pos := Nat (Text'First);
       while Pos < Target and then Pos <= Nat (Text'Last) loop
+         pragma Loop_Variant (Increases => Pos);
          if Text (Positive (Pos)) = Character'Val (13) then
             Line := Line + 1;
             Column := 1;
@@ -3625,12 +3915,14 @@ package body Regexp is
       Target := Natural'Min (Found.First, Text'Length);
       Start := Target;
       while Start > 1 loop
+         pragma Loop_Variant (Decreases => Start);
          exit when Text (Positive (Nat (Text'First) + Start - 2)) in Character'Val (10) | Character'Val (13);
          Start := Start - 1;
       end loop;
 
       Finish := Target;
       while Finish <= Text'Length loop
+         pragma Loop_Variant (Increases => Finish);
          exit when Text (Positive (Nat (Text'First) + Finish - 1)) in Character'Val (10) | Character'Val (13);
          Finish := Finish + 1;
       end loop;
@@ -4117,6 +4409,7 @@ package body Regexp is
         (Offset <= Text'Length and then Byte (Offset) in 16#80# .. 16#BF#);
    begin
       while Pos <= Text'Length loop
+         pragma Loop_Variant (Increases => Pos);
          declare
             B : constant Natural := Byte (Pos);
          begin
@@ -4221,6 +4514,10 @@ package body Regexp is
      (Options : Match_Options;
       Steps   : in out Natural;
       Step_Limited : in out Boolean)
+     with Post => Steps >= Steps'Old
+                  and then (Step_Limited or else Steps > Steps'Old)
+                  and then (if Step_Limited'Old then Step_Limited and then Steps = Steps'Old),
+          Always_Terminates
    is
       --  Cancellation remains bounded without paying for an indirect callback
       --  and, commonly, an atomic load on every NFA transition.  Step zero is
@@ -4238,6 +4535,10 @@ package body Regexp is
          Step_Limited := True;
          return;
       end if;
+      pragma Annotate
+        (GNATprove, Intentional,
+         "call via access-to-subprogram might be nonterminating",
+         "the abort callback is caller-supplied; Match_Abort_Callback documents that it must return");
 
       if Steps >= Options.Max_Steps then
          Step_Limited := True;
@@ -4255,7 +4556,10 @@ package body Regexp is
       Options      : Match_Options;
       Steps        : in out Natural;
       Step_Limited : in out Boolean;
-      Passed       : out Boolean);
+      Passed       : out Boolean)
+     with Post               => Steps >= Steps'Old,
+          Subprogram_Variant => (Increases => Steps, Decreases => 3),
+          Always_Terminates;
 
    procedure Check_Lookahead
      (Expression   : Regexp;
@@ -4266,6 +4570,9 @@ package body Regexp is
       Steps        : in out Natural;
       Step_Limited : in out Boolean;
       Passed       : out Boolean)
+     with Post               => Steps >= Steps'Old,
+          Subprogram_Variant => (Increases => Steps, Decreases => 2),
+          Always_Terminates
    is
       Current : Active_Set := [others => False];
       Next    : Active_Set;
@@ -4282,7 +4589,15 @@ package body Regexp is
          return False;
       end Any_Active;
 
-      procedure Add_Assertion_State (Set : in out Active_Set; Index : State_Index; Position : Natural) is
+      --  The lookaround checks recurse into one another; Steps grows along
+      --  every chain that does work, and the second variant component
+      --  orders the calls that do none (lookbehind -> lookahead -> here).
+      procedure Add_Assertion_State (Set : in out Active_Set; Index : State_Index; Position : Natural)
+        with Post               => Steps >= Steps'Old,
+             Subprogram_Variant => (Increases => Steps, Decreases => 1),
+             Always_Terminates
+      is
+         Entry_Steps : constant Natural := Steps with Ghost;
          Pending : array (Positive range 1 .. Default_Max_States) of State_Index := [others => No_State];
          Head    : Positive := 1;
          Tail    : Natural := 0;
@@ -4317,6 +4632,8 @@ package body Regexp is
          while Head <= Tail loop
             pragma Loop_Invariant (Head in 1 .. Default_Max_States);
             pragma Loop_Invariant (Tail <= Default_Max_States);
+            pragma Loop_Invariant (Steps >= Entry_Steps);
+            pragma Loop_Invariant (if Tail >= 1 then Steps > Entry_Steps);
             pragma Loop_Variant (Increases => Head);
 
             declare
@@ -4332,27 +4649,12 @@ package body Regexp is
                            Enqueue (Node.Out_2);
 
                         when Node_Start_Line =>
-                           if Position = Nat (Text'First)
-                             or else
-                                (Effective_Multiline_Anchors (Node, Options)
-                                and then Position > Nat (Text'First)
-                                and then Position <= Nat (Text'Last) + 1
-                                and then
-                                  (Text (Positive (Position - 1)) = Character'Val (10)
-                                   or else Text (Positive (Position - 1)) = Character'Val (13)))
-                           then
+                           if Start_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                               Enqueue (Node.Out_1);
                            end if;
 
                         when Node_End_Line =>
-                           if Position > Nat (Text'Last)
-                             or else
-                                (Effective_Multiline_Anchors (Node, Options)
-                                and then Position <= Nat (Text'Last)
-                                and then
-                                  (Text (Positive (Position)) = Character'Val (10)
-                                   or else Text (Positive (Position)) = Character'Val (13)))
-                           then
+                           if End_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                               Enqueue (Node.Out_1);
                            end if;
 
@@ -4427,6 +4729,7 @@ package body Regexp is
          pragma Loop_Invariant (Pos >= Nat (Text'First));
          pragma Loop_Invariant (Pos >= Positive'First);
          pragma Loop_Invariant (Pos <= Nat (Text'Last) + 1);
+         pragma Loop_Invariant (Steps >= Steps'Loop_Entry);
          pragma Loop_Variant (Increases => Pos);
 
          for I in 1 .. Expression.State_Count loop
@@ -4440,6 +4743,7 @@ package body Regexp is
 
          Next := [others => False];
          for I in 1 .. Expression.State_Count loop
+            pragma Loop_Invariant (Steps >= Steps'Loop_Entry);
             if Current (I) then
                declare
                   Node : constant State := Expression.States (I);
@@ -4520,6 +4824,8 @@ package body Regexp is
       Step_Limited : in out Boolean;
       Matched      : out Boolean;
       End_Pos      : out Natural)
+     with Post => Steps >= Steps'Old,
+          Always_Terminates
    is
       Current : Active_Set := [others => False];
       Next    : Active_Set;
@@ -4571,6 +4877,7 @@ package body Regexp is
          while Head <= Tail loop
             pragma Loop_Invariant (Head in 1 .. Default_Max_States);
             pragma Loop_Invariant (Tail <= Default_Max_States);
+            pragma Loop_Invariant (Steps >= Steps'Loop_Entry);
             pragma Loop_Variant (Increases => Head);
 
             declare
@@ -4586,27 +4893,12 @@ package body Regexp is
                            Enqueue (Node.Out_2);
 
                         when Node_Start_Line =>
-                           if Position = Nat (Text'First)
-                             or else
-                               (Effective_Multiline_Anchors (Node, Options)
-                                and then Position > Nat (Text'First)
-                                and then Position <= Nat (Text'Last) + 1
-                                and then
-                                  (Text (Positive (Position - 1)) = Character'Val (10)
-                                   or else Text (Positive (Position - 1)) = Character'Val (13)))
-                           then
+                           if Start_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                               Enqueue (Node.Out_1);
                            end if;
 
                         when Node_End_Line =>
-                           if Position > Nat (Text'Last)
-                             or else
-                               (Effective_Multiline_Anchors (Node, Options)
-                                and then Position <= Nat (Text'Last)
-                                and then
-                                  (Text (Positive (Position)) = Character'Val (10)
-                                   or else Text (Positive (Position)) = Character'Val (13)))
-                           then
+                           if End_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                               Enqueue (Node.Out_1);
                            end if;
 
@@ -4679,6 +4971,7 @@ package body Regexp is
          pragma Loop_Invariant (Pos >= Nat (Text'First));
          pragma Loop_Invariant (Pos >= Positive'First);
          pragma Loop_Invariant (Pos <= Nat (Text'Last) + 1);
+         pragma Loop_Invariant (Steps >= Steps'Loop_Entry);
          pragma Loop_Variant (Increases => Pos);
 
          for I in 1 .. Expression.State_Count loop
@@ -4692,6 +4985,7 @@ package body Regexp is
 
          Next := [others => False];
          for I in 1 .. Expression.State_Count loop
+            pragma Loop_Invariant (Steps >= Steps'Loop_Entry);
             if Current (I) then
                declare
                   Node : constant State := Expression.States (I);
@@ -4752,11 +5046,22 @@ package body Regexp is
       Options      : Match_Options;
       Steps        : in out Natural;
       Step_Limited : in out Boolean)
+     with Relaxed_Initialization => Active,
+          Pre                => Active_Count <= Active'Last
+                                and then (for all I in 1 .. Active_Count => Active (I)'Initialized),
+          Post               => Active_Count >= Active_Count'Old
+                                and then Active_Count <= Active'Last
+                                and then (for all I in 1 .. Active_Count => Active (I)'Initialized),
+          Subprogram_Variant => (Increases => Active_Count),
+          Always_Terminates
    is
+      Entry_Count : constant Natural := Active_Count with Ghost;
       --  Every queued state is written before it is read.  Size this closure
       --  worklist to the compiled expression instead of clearing the global
-      --  2,048-state ceiling on every input character.
-      Pending : array (Positive range 1 .. Expression.State_Count) of State_Index;
+      --  2,048-state ceiling on every input character; the loop invariant
+      --  carries "1 .. Tail is written" instead.
+      Pending : array (Positive range 1 .. Expression.State_Count) of State_Index
+        with Relaxed_Initialization;
       Head    : Positive := 1;
       Tail    : Natural := 0;
 
@@ -4796,6 +5101,11 @@ package body Regexp is
       while Head <= Tail loop
          pragma Loop_Invariant (Head in 1 .. Expression.State_Count);
          pragma Loop_Invariant (Tail <= Expression.State_Count);
+         pragma Loop_Invariant (Active_Count >= Entry_Count);
+         pragma Loop_Invariant (if Tail >= 1 then Active_Count > Entry_Count);
+         pragma Loop_Invariant (Active_Count <= Active'Last);
+         pragma Loop_Invariant (for all I in 1 .. Active_Count => Active (I)'Initialized);
+         pragma Loop_Invariant (for all I in 1 .. Tail => Pending (I)'Initialized);
          pragma Loop_Variant (Increases => Head);
 
          declare
@@ -4811,27 +5121,12 @@ package body Regexp is
                         Enqueue (Node.Out_2);
 
                      when Node_Start_Line =>
-                        if Position = Nat (Text'First)
-                          or else
-                            (Effective_Multiline_Anchors (Node, Options)
-                             and then Position > Nat (Text'First)
-                             and then Position <= Nat (Text'Last) + 1
-                             and then
-                               (Text (Positive (Position - 1)) = Character'Val (10)
-                                or else Text (Positive (Position - 1)) = Character'Val (13)))
-                        then
+                        if Start_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                            Enqueue (Node.Out_1);
                         end if;
 
                      when Node_End_Line =>
-                        if Position > Nat (Text'Last)
-                          or else
-                            (Effective_Multiline_Anchors (Node, Options)
-                             and then Position <= Nat (Text'Last)
-                             and then
-                               (Text (Positive (Position)) = Character'Val (10)
-                                or else Text (Positive (Position)) = Character'Val (13)))
-                        then
+                        if End_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                            Enqueue (Node.Out_1);
                         end if;
 
@@ -5095,7 +5390,11 @@ package body Regexp is
       Captures     : Capture_Set;
       Steps        : in out Natural;
       Step_Limited : in out Boolean)
+     with Post               => Steps >= Steps'Old,
+          Subprogram_Variant => (Increases => Steps),
+          Always_Terminates
    is
+      Entry_Steps : constant Natural := Steps with Ghost;
       --  The queue of states still to expand. The captures each was reached
       --  with are not queued alongside: Enqueue has already stored them in
       --  Set, and a state is enqueued at most once -- Enqueue returns early
@@ -5146,6 +5445,8 @@ package body Regexp is
       while Head <= Tail loop
          pragma Loop_Invariant (Head in 1 .. Default_Max_States);
          pragma Loop_Invariant (Tail <= Default_Max_States);
+         pragma Loop_Invariant (Steps >= Entry_Steps);
+         pragma Loop_Invariant (if Tail >= 1 then Steps > Entry_Steps);
          pragma Loop_Variant (Increases => Head);
 
          declare
@@ -5168,27 +5469,12 @@ package body Regexp is
                         Enqueue (Node.Out_2, Current_Captures);
 
                      when Node_Start_Line =>
-                        if Position = Nat (Text'First)
-                          or else
-                            (Effective_Multiline_Anchors (Node, Options)
-                             and then Position > Nat (Text'First)
-                             and then Position <= Nat (Text'Last) + 1
-                             and then
-                               (Text (Positive (Position - 1)) = Character'Val (10)
-                                or else Text (Positive (Position - 1)) = Character'Val (13)))
-                        then
+                        if Start_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                            Enqueue (Node.Out_1, Current_Captures);
                         end if;
 
                      when Node_End_Line =>
-                        if Position > Nat (Text'Last)
-                          or else
-                            (Effective_Multiline_Anchors (Node, Options)
-                             and then Position <= Nat (Text'Last)
-                             and then
-                               (Text (Positive (Position)) = Character'Val (10)
-                                or else Text (Positive (Position)) = Character'Val (13)))
-                        then
+                        if End_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                            Enqueue (Node.Out_1, Current_Captures);
                         end if;
 
@@ -5309,7 +5595,8 @@ package body Regexp is
       Next        : in out Capture_Thread_Set;
       Found       : out Match_Result;
       Captures    : out Capture_Set)
-      with Pre => Text'Last < Positive'Last
+      with Pre => Text'Last < Positive'Last,
+           Always_Terminates
    is
       Empty        : constant Capture_Set := [others => <>];
       Steps        : Natural := 0;
@@ -5522,7 +5809,9 @@ package body Regexp is
       --  Explore one path. Live carries the captures recorded so far; a
       --  capture node changes one field, explores, and puts the old value
       --  back, so a path that fails leaves nothing behind for its sibling.
-      procedure Explore (Index : State_Index; Position : Natural; Depth : Positive);
+      procedure Explore (Index : State_Index; Position : Natural; Depth : Positive)
+        with Subprogram_Variant => (Increases => Depth),
+             Always_Terminates;
 
       -------------
       -- Explore --
@@ -5577,27 +5866,12 @@ package body Regexp is
                   end if;
 
                when Node_Start_Line =>
-                  if Position = Nat (Text'First)
-                    or else
-                      (Effective_Multiline_Anchors (Node, Options)
-                       and then Position > Nat (Text'First)
-                       and then Position <= Nat (Text'Last) + 1
-                       and then
-                         (Text (Positive (Position - 1)) = Character'Val (10)
-                          or else Text (Positive (Position - 1)) = Character'Val (13)))
-                  then
+                  if Start_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                      Explore (Node.Out_1, Position, Depth + 1);
                   end if;
 
                when Node_End_Line =>
-                  if Position > Nat (Text'Last)
-                    or else
-                      (Effective_Multiline_Anchors (Node, Options)
-                       and then Position <= Nat (Text'Last)
-                       and then
-                         (Text (Positive (Position)) = Character'Val (10)
-                          or else Text (Positive (Position)) = Character'Val (13)))
-                  then
+                  if End_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                      Explore (Node.Out_1, Position, Depth + 1);
                   end if;
 
@@ -5767,7 +6041,13 @@ package body Regexp is
       Best_Matched : Boolean := False;
       Best_Last    : Natural := 0;
 
-      procedure Explore (Index : State_Index; Position : Natural) is
+      --  Every call either consumes a step or returns, so Steps strictly
+      --  grows along any chain of recursive calls.
+      procedure Explore (Index : State_Index; Position : Natural)
+        with Post               => Steps >= Steps'Old,
+             Subprogram_Variant => (Increases => Steps),
+             Always_Terminates
+      is
          Node       : State;
          Passed     : Boolean;
          Atomic_Ok  : Boolean;
@@ -5805,27 +6085,12 @@ package body Regexp is
                end if;
 
             when Node_Start_Line =>
-               if Position = Nat (Text'First)
-                 or else
-                   (Effective_Multiline_Anchors (Node, Options)
-                    and then Position > Nat (Text'First)
-                    and then Position <= Nat (Text'Last) + 1
-                    and then
-                      (Text (Positive (Position - 1)) = Character'Val (10)
-                       or else Text (Positive (Position - 1)) = Character'Val (13)))
-               then
+               if Start_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                   Explore (Node.Out_1, Position);
                end if;
 
             when Node_End_Line =>
-               if Position > Nat (Text'Last)
-                 or else
-                   (Effective_Multiline_Anchors (Node, Options)
-                    and then Position <= Nat (Text'Last)
-                    and then
-                      (Text (Positive (Position)) = Character'Val (10)
-                       or else Text (Positive (Position)) = Character'Val (13)))
-               then
+               if End_Anchor_Passes (Node, Text, Position, Options, Expression.Line_Break_Mode) then
                   Explore (Node.Out_1, Position);
                end if;
 
@@ -5940,6 +6205,7 @@ package body Regexp is
       end if;
 
       loop
+         pragma Loop_Variant (Increases => Inspected);
          Inspected := Inspected + 1;
          if Inspected > Expression.State_Count
            or else Expression.States (Positive (Index)).Kind
@@ -5996,6 +6262,7 @@ package body Regexp is
       end if;
 
       loop
+         pragma Loop_Variant (Increases => Inspected);
          Inspected := Inspected + 1;
          if Inspected > Expression.State_Count
            or else Expression.States (Positive (Index)).Kind
@@ -6074,6 +6341,92 @@ package body Regexp is
       end if;
    end Deterministic_Terminal_Run_Overlap;
 
+   function With_Line_Break_Mode
+     (Expression : Regexp; Mode : Line_Break_Mode_Type) return Regexp is
+   begin
+      return Result : Regexp := Expression do
+         Result.Line_Break_Mode := Mode;
+      end return;
+   end With_Line_Break_Mode;
+
+   function May_Consume_Byte
+     (Expression : Regexp; Value : Character;
+      Options : Match_Options := (others => <>)) return Boolean
+   is
+      Text : constant String := String'(1 => Value);
+   begin
+      if not Expression.Valid then
+         return True;
+      end if;
+      for Index in 1 .. Expression.State_Count loop
+         declare
+            Node : constant State := Expression.States (Index);
+         begin
+            case Node.Kind is
+               when Node_Char =>
+                  if Char_Matches (Expression, Node, Text, 1, Effective_Case_Sensitive (Node, Options)) then
+                     return True;
+                  end if;
+               when Node_Any =>
+                  if Any_Matches (Expression, Node, Text, 1, Options) then
+                     return True;
+                  end if;
+               when Node_Class =>
+                  if Class_Matches (Expression, Node, Text, 1, Effective_Case_Sensitive (Node, Options)) then
+                     return True;
+                  end if;
+               when Node_Backreference | Node_Atomic =>
+                  return True;
+               when others =>
+                  null;
+            end case;
+         end;
+      end loop;
+      return False;
+   end May_Consume_Byte;
+
+   function Records_Are_Independent
+     (Expression : Regexp;
+      Terminator : Character;
+      Options    : Match_Options := (others => <>);
+      Allow_Empty : Boolean := False) return Boolean
+   is
+      Terminators : constant String :=
+        (if Expression.Line_Break_Mode = CRLF_Line_Break then Terminator & ASCII.CR
+         else String'(1 => Terminator));
+   begin
+      if not Expression.Valid or else (not Allow_Empty and then May_Match_Empty (Expression)) then
+         return False;
+      end if;
+      for Byte of Terminators loop
+         if May_Consume_Byte (Expression, Byte, Options) then
+            return False;
+         end if;
+      end loop;
+      for Index in 1 .. Expression.State_Count loop
+         declare
+            Node : constant State := Expression.States (Index);
+         begin
+            case Node.Kind is
+               when Node_Start_Line | Node_End_Line =>
+                  if Terminator not in ASCII.LF | ASCII.CR
+                    or else not Effective_Multiline_Anchors (Node, Options)
+                  then
+                     return False;
+                  end if;
+               when Node_Start_Absolute | Node_End_Absolute | Node_End_Absolute_Optional_Newline
+                  | Node_Backreference | Node_Lookahead_Positive | Node_Lookahead_Negative
+                  | Node_Lookbehind_Positive | Node_Lookbehind_Negative | Node_Atomic =>
+                  return False;
+               when others =>
+                  null;
+            end case;
+
+         end;
+      end loop;
+      return True;
+   end Records_Are_Independent;
+
    function Deterministic_Terminal_Run_Excludes
      (Expression : Regexp;
       Value      : Character;
@@ -6088,7 +6441,7 @@ package body Regexp is
          return False;
       end if;
       declare
-         Node : State renames Expression.States (Positive (Repeat_Node));
+         Node : constant State := Expression.States (Positive (Repeat_Node));
       begin
          return
            (case Node.Kind is
@@ -6123,7 +6476,7 @@ package body Regexp is
          return;
       end if;
       declare
-         Node : State renames Expression.States (Positive (Repeat_Node));
+         Node : constant State := Expression.States (Positive (Repeat_Node));
       begin
          if not Effective_Case_Sensitive (Node, Options)
            or else Node.Kind /= Node_Class
@@ -6136,7 +6489,7 @@ package body Regexp is
             return;
          end if;
          declare
-            Token : Class_Token renames Expression.Class_Pool (Positive (Node.Class.First));
+            Token : constant Class_Token := Expression.Class_Pool (Positive (Node.Class.First));
          begin
             if Token.Hi <= Code_Point (Character'Pos (Character'Last)) then
                Low := Character'Val (Token.Lo);
@@ -6155,6 +6508,7 @@ package body Regexp is
       Options     : Match_Options;
       Applied     : out Boolean;
       Result      : out Match_Result)
+     with Always_Terminates
    is
       Tail         : State_Index := No_State;
       Index        : State_Index := Expression.Start;
@@ -6164,7 +6518,9 @@ package body Regexp is
       Best_Matched : Boolean := False;
       Best_Last    : Natural := 0;
 
-      procedure Consume (Count : Positive);
+      procedure Consume (Count : Positive)
+        with Post => Steps >= Steps'Old
+                     and then (Step_Limited or else Steps > Steps'Old);
       procedure Node_Matches
         (State_Number : State_Index;
          At_Position  : Natural;
@@ -6175,6 +6531,9 @@ package body Regexp is
       procedure Consume (Count : Positive) is
       begin
          for I in 1 .. Count loop
+            pragma Loop_Invariant (Steps >= Steps'Loop_Entry);
+            pragma Loop_Invariant
+              (if I > 1 then not Step_Limited and then Steps > Steps'Loop_Entry);
             Consume_Step (Options, Steps, Step_Limited);
             exit when Step_Limited;
          end loop;
@@ -6246,6 +6605,7 @@ package body Regexp is
       end if;
 
       loop
+         pragma Loop_Variant (Increases => Steps);
          declare
             Matches : Boolean;
             Width   : Positive;
@@ -6289,6 +6649,7 @@ package body Regexp is
       end if;
 
       while Position <= Nat (Text'Last) loop
+         pragma Loop_Variant (Increases => Steps);
          declare
             Matches : Boolean;
             Width   : Positive;
@@ -6333,6 +6694,7 @@ package body Regexp is
       Options     : Match_Options;
       Applied     : out Boolean;
       Result      : out Match_Result)
+     with Always_Terminates
    is
       Prefix_Tail : State_Index := No_State;
       Repeat_Node : State_Index := No_State;
@@ -6343,7 +6705,9 @@ package body Regexp is
       Best_Matched : Boolean := False;
       Best_Last    : Natural := 0;
 
-      procedure Consume (Count : Positive);
+      procedure Consume (Count : Positive)
+        with Post => Steps >= Steps'Old
+                     and then (Step_Limited or else Steps > Steps'Old);
       procedure Node_Matches
         (State_Number : State_Index;
          At_Position  : Natural;
@@ -6354,6 +6718,9 @@ package body Regexp is
       procedure Consume (Count : Positive) is
       begin
          for I in 1 .. Count loop
+            pragma Loop_Invariant (Steps >= Steps'Loop_Entry);
+            pragma Loop_Invariant
+              (if I > 1 then not Step_Limited and then Steps > Steps'Loop_Entry);
             Consume_Step (Options, Steps, Step_Limited);
             exit when Step_Limited;
          end loop;
@@ -6424,6 +6791,7 @@ package body Regexp is
       end if;
 
       loop
+         pragma Loop_Variant (Increases => Steps);
          declare
             Matches : Boolean;
             Width   : Positive;
@@ -6466,6 +6834,7 @@ package body Regexp is
       end if;
 
       while Position <= Nat (Text'Last) loop
+         pragma Loop_Variant (Increases => Steps);
          declare
             Matches : Boolean;
             Width   : Positive;
@@ -6549,6 +6918,7 @@ package body Regexp is
 
       Index := Suffix_Node;
       while Index /= No_State and then Inspected < Expression.State_Count loop
+         pragma Loop_Variant (Increases => Inspected);
          Inspected := Inspected + 1;
          case Expression.States (Positive (Index)).Kind is
             when Node_Char | Node_Any | Node_Class =>
@@ -6584,6 +6954,7 @@ package body Regexp is
    is
       Prefix_Tail : State_Index;
       Index       : State_Index;
+      Walked      : Natural := 0;
 
       function Same_Predicate (Left, Right : State) return Boolean is
         (Left.Kind = Right.Kind
@@ -6604,14 +6975,19 @@ package body Regexp is
 
       Index := Expression.Start;
       loop
-         if not Same_Predicate
-           (Expression.States (Positive (Index)),
-            Expression.States (Positive (Repeat_Node)))
+         pragma Loop_Invariant (Walked <= Expression.State_Count);
+         pragma Loop_Invariant (Minimum = Walked);
+         pragma Loop_Variant (Increases => Walked);
+         if Walked = Expression.State_Count
+           or else not Same_Predicate
+             (Expression.States (Positive (Index)),
+              Expression.States (Positive (Repeat_Node)))
          then
             Minimum := 0;
             Repeat_Node := No_State;
             return;
          end if;
+         Walked := Walked + 1;
          Minimum := Minimum + 1;
          exit when Index = Prefix_Tail;
          Index := Expression.States (Positive (Index)).Out_1;
@@ -6634,7 +7010,7 @@ package body Regexp is
       Expression.Cached_Terminal_Run_Repeat := Repeat_Node;
       if Repeat_Node /= No_State then
          declare
-            Node : State renames Expression.States (Positive (Repeat_Node));
+            Node : constant State := Expression.States (Positive (Repeat_Node));
          begin
             if Node.Kind = Node_Class
               and then Node.Class.First /= 0
@@ -6677,6 +7053,7 @@ package body Regexp is
       Options     : Match_Options;
       Applied     : out Boolean;
       Result      : out Match_Result)
+     with Always_Terminates
    is
       Anchor_Node : State_Index;
       Repeat_Node : State_Index;
@@ -6749,6 +7126,7 @@ package body Regexp is
          Candidate_Last : Natural;
       begin
          loop
+            pragma Loop_Variant (Increases => Steps);
             Consume;
             if Step_Limited then
                return;
@@ -6792,19 +7170,12 @@ package body Regexp is
          return;
       end if;
       declare
-         Anchor : State renames Expression.States (Positive (Anchor_Node));
+         Anchor : constant State := Expression.States (Positive (Anchor_Node));
          Passed : constant Boolean :=
            (case Anchor.Kind is
                when Node_Start_Absolute => Start_Pos = Nat (Text'First),
                when Node_Start_Line =>
-                 Start_Pos = Nat (Text'First)
-                 or else
-                   (Effective_Multiline_Anchors (Anchor, Options)
-                    and then Start_Pos > Nat (Text'First)
-                    and then Start_Pos <= Nat (Text'Last) + 1
-                    and then
-                      (Text (Positive (Start_Pos - 1)) = Character'Val (10)
-                       or else Text (Positive (Start_Pos - 1)) = Character'Val (13))),
+                 Start_Anchor_Passes (Anchor, Text, Start_Pos, Options, Expression.Line_Break_Mode),
                when others => False);
       begin
          if not Passed then
@@ -6814,6 +7185,7 @@ package body Regexp is
       end;
 
       loop
+         pragma Loop_Variant (Increases => Steps);
          Try_Suffix;
          if Step_Limited then
             Result := (Status => Match_Limit_Exceeded, Steps_Used => Steps, others => <>);
@@ -6862,7 +7234,8 @@ package body Regexp is
       Current     : in out Active_Set;
       Next        : in out Active_Set;
       Result      : out Match_Result)
-      with Pre => Text'Last < Positive'Last
+      with Pre => Text'Last < Positive'Last,
+           Always_Terminates
    is
       Steps        : Natural := 0;
       Step_Limited : Boolean := False;
@@ -6875,8 +7248,10 @@ package body Regexp is
       Last         : Natural;
       Capture_Found : Match_Result;
       Capture_Set_Value : Capture_Set := [others => <>];
-      Current_List  : Active_List;
-      Next_List     : Active_List;
+      --  Filled up to Current_Count / Next_Count; never cleared (see the
+      --  loop invariants) because this runs once per start position.
+      Current_List  : Active_List with Relaxed_Initialization;
+      Next_List     : Active_List with Relaxed_Initialization;
       Current_Count : Natural := 0;
       Next_Count    : Natural := 0;
       Point         : Code_Point := 0;
@@ -6954,6 +7329,9 @@ package body Regexp is
          pragma Loop_Invariant (Pos >= Nat (Text'First));
          pragma Loop_Invariant (Pos >= Positive'First);
          pragma Loop_Invariant (Pos <= Nat (Text'Last) + 1);
+         pragma Loop_Invariant (Current_Count <= Current_List'Last);
+         pragma Loop_Invariant
+           (for all I in 1 .. Current_Count => Current_List (I)'Initialized);
          pragma Loop_Variant (Increases => Pos);
 
          Matched := False;
@@ -6994,6 +7372,9 @@ package body Regexp is
 
          Next_Count := 0;
          for I in 1 .. Current_Count loop
+            pragma Loop_Invariant (Next_Count <= Next_List'Last);
+            pragma Loop_Invariant
+              (for all J in 1 .. Next_Count => Next_List (J)'Initialized);
             declare
                State_Position : constant Positive := Positive (Current_List (I));
             begin
@@ -7098,6 +7479,8 @@ package body Regexp is
          end loop;
          Current_Count := Next_Count;
          for I in 1 .. Next_Count loop
+            pragma Loop_Invariant
+              (for all J in 1 .. I - 1 => Current_List (J)'Initialized);
             Current_List (I) := Next_List (I);
             Current (Positive (Next_List (I))) := True;
             Next (Positive (Next_List (I))) := False;
@@ -7160,6 +7543,7 @@ package body Regexp is
         (Minimum : Natural;
          Applied : out Boolean;
          Found   : out Match_Result)
+        with Always_Terminates
       is
          Prefix_Tail : State_Index;
          Repeat_Node : State_Index;
@@ -7177,7 +7561,7 @@ package body Regexp is
 
          procedure Test_Node;
          procedure Test_Node is
-            Node : State renames Expression.States (Positive (Repeat_Node));
+            Node : constant State := Expression.States (Positive (Repeat_Node));
          begin
             Width :=
               (if Expression.Compiled_Mode = ASCII_Mode
@@ -7231,7 +7615,7 @@ package body Regexp is
 
          Terminal_Star_Shape (Expression, Prefix_Tail, Repeat_Node);
          declare
-            Node : State renames Expression.States (Positive (Repeat_Node));
+            Node : constant State := Expression.States (Positive (Repeat_Node));
          begin
             Fast_Range :=
               Effective_Case_Sensitive (Node, Options)
@@ -7271,7 +7655,13 @@ package body Regexp is
                   Native_First,
                   Native_Last,
                   Native_Inspected);
-               Steps := Steps + Native_Inspected;
+               --  The native search sits outside SPARK, so its count is
+               --  not known to stay within the text. It cannot inspect more
+               --  than the rest of the text, and the guard above keeps that
+               --  within Max_Steps.
+               Steps :=
+                 Steps
+                 + Natural'Min (Native_Inspected, Nat (Text'Last) - Position + 1);
                if Native_Found then
                   Found :=
                     (Status => Match_Ok,
@@ -7286,6 +7676,7 @@ package body Regexp is
          end if;
 
          while Position <= Nat (Text'Last) loop
+            pragma Loop_Variant (Increases => Steps);
             if Options.Abort_Callback = null then
                if Steps >= Options.Max_Steps then
                   Step_Limited := True;
@@ -7353,9 +7744,10 @@ package body Regexp is
          Inspected : Natural := 0;
       begin
          while Index /= No_State and then Inspected < Expression.State_Count loop
+            pragma Loop_Variant (Increases => Inspected);
             Inspected := Inspected + 1;
             declare
-               Node : State renames Expression.States (Positive (Index));
+               Node : constant State := Expression.States (Positive (Index));
             begin
                case Node.Kind is
                   when Node_Capture_Start | Node_Capture_End =>
@@ -7537,6 +7929,7 @@ package body Regexp is
       end if;
 
       while Start <= Text'Length loop
+         pragma Loop_Variant (Increases => Start);
          if Prefix_At (Start) then
             declare
                Found : constant Match_Result := Find_From (Expression, Text, Start, Options);
@@ -7592,7 +7985,8 @@ package body Regexp is
       Found      : out Match_Result;
       Captures   : out Text_Range_Array;
       Count      : out Natural;
-      Options    : Match_Options := (others => <>))
+      Options    : Match_Options := (others => <>);
+      Last_Start : Natural := Natural'Last)
    is
       Local_Captures : Capture_Set := [others => <>];
       Start          : Positive;
@@ -7614,6 +8008,10 @@ package body Regexp is
          Found := (Status => Invalid_Regexp, others => <>);
          return;
       end if;
+      if From > Last_Start then
+         Found := (Status => No_Match, others => <>);
+         return;
+      end if;
 
       Count := Natural'Min (Expression.Capture_Count, Captures'Length);
       if Text'Length = 0 then
@@ -7632,7 +8030,9 @@ package body Regexp is
       end if;
 
       Start := Pos_Or_First (Nat (Text'First) + (From - 1));
-      while Start <= Nat (Text'Last) + 1 loop
+      while Start <= Nat (Text'Last) + 1
+        and then Start - Nat (Text'First) + 1 <= Last_Start
+      loop
          pragma Loop_Variant (Increases => Start);
 
          if Total_Steps >= Options.Max_Steps then
@@ -7970,6 +8370,7 @@ package body Regexp is
 
       Start (Cursor, Expression, Options => Options);
       loop
+         pragma Loop_Variant (Increases => Result.Count);
          Next (Cursor, Text, Found);
          if Found.Steps_Used > Natural'Last - Result.Steps_Used then
             Result.Status := Find_All_Limit_Exceeded;
@@ -8021,6 +8422,7 @@ package body Regexp is
 
       Start (Cursor, Expression, Options => Options);
       loop
+         pragma Loop_Variant (Increases => Result.Count);
          Next (Cursor, Text, Found);
          if Found.Steps_Used > Natural'Last - Result.Steps_Used then
             Result.Status := Find_All_Limit_Exceeded;
@@ -8774,7 +9176,8 @@ package body Regexp is
       Text     : String;
       Found    : out Match_Result;
       Captures : out Text_Range_Array;
-      Count    : out Natural)
+      Count    : out Natural;
+      Last_Start : Natural := Natural'Last)
    is
    begin
       Count := 0;
@@ -8785,8 +9188,13 @@ package body Regexp is
          return;
       end if;
 
-      Find_From_Planned_With_Captures
-        (Cursor.Expression, Text, Cursor.From, Found, Captures, Count, Cursor.Options);
+      if Last_Start = Natural'Last then
+         Find_From_Planned_With_Captures
+           (Cursor.Expression, Text, Cursor.From, Found, Captures, Count, Cursor.Options);
+      else
+         Find_From_With_Captures
+           (Cursor.Expression, Text, Cursor.From, Found, Captures, Count, Cursor.Options, Last_Start);
+      end if;
       case Found.Status is
          when Match_Ok =>
             if Found.Last < Found.First then
@@ -9351,6 +9759,7 @@ package body Regexp is
    is
       Current : State_Index;
       Visited : array (Positive range 1 .. Default_Max_States) of Boolean := [others => False];
+      Visits  : Natural := 0;
       Ok      : Boolean;
    begin
       Output := [others => Character'Val (0)];
@@ -9362,8 +9771,13 @@ package body Regexp is
       end if;
 
       Current := Expression.Start;
-      while Current /= No_State and then not Visited (Positive (Current)) loop
+      while Current /= No_State
+        and then not Visited (Positive (Current))
+        and then Visits < Visited'Length
+      loop
+         pragma Loop_Variant (Increases => Visits);
          Visited (Positive (Current)) := True;
+         Visits := Visits + 1;
          declare
             Node : constant State := Expression.States (Positive (Current));
          begin
@@ -9434,6 +9848,7 @@ package body Regexp is
    is
       Current : State_Index;
       Visited : array (Positive range 1 .. Default_Max_States) of Boolean := [others => False];
+      Visits  : Natural := 0;
       Run     : String (1 .. Default_Max_Pattern_Length) := [others => Character'Val (0)];
       Best    : String (1 .. Default_Max_Pattern_Length) := [others => Character'Val (0)];
       Run_Last  : Natural := 0;
@@ -9461,8 +9876,13 @@ package body Regexp is
 
       Anchored_Star_Shape (Expression, Anchor_Node, Repeat_Node, Suffix_Node);
       Current := (if Anchor_Node = No_State then Expression.Start else Suffix_Node);
-      while Current /= No_State and then not Visited (Positive (Current)) loop
+      while Current /= No_State
+        and then not Visited (Positive (Current))
+        and then Visits < Visited'Length
+      loop
+         pragma Loop_Variant (Increases => Visits);
          Visited (Positive (Current)) := True;
+         Visits := Visits + 1;
          declare
             Node : constant State := Expression.States (Positive (Current));
          begin

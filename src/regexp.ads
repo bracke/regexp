@@ -53,7 +53,9 @@ package Regexp is
       Invalid_Regexp);
       --  The supplied expression is not a valid compiled regular expression.
 
-   --  Optional callback used to request cancellation during matching.
+   --  Optional callback used to request cancellation during matching. It is
+   --  polled while matching runs and must return promptly; the matcher's
+   --  termination relies on it.
    type Match_Abort_Callback is access function return Boolean;
 
    --  Result status returned by Find_All.
@@ -192,6 +194,11 @@ package Regexp is
    --  property. ASCII_Mode examines ASCII letters only. UTF_8_Mode uses the
    --  Unicode version bundled with this library and treats malformed bytes as
    --  individual non-uppercase input units.
+
+   --  Which bytes form line boundaries for multiline anchors. The default
+   --  preserves the native LF-or-CR policy. CRLF mode treats a CR/LF pair as
+   --  one boundary and also accepts lone CR or LF; LF mode treats CR as content.
+   type Line_Break_Mode_Type is (Any_Line_Break, LF_Line_Break, CRLF_Line_Break);
 
    --  Options controlling matching behavior.
    type Match_Options is record
@@ -1494,7 +1501,8 @@ package Regexp is
       Captures   : out Text_Range_Array;
       Count      : out Natural;
       Options    : Match_Options := (others => <>))
-      with Pre => Text'Last < Positive'Last;
+      with Pre => Text'Last < Positive'Last,
+           Always_Terminates;
 
    --  Return the number of capture groups compiled into Expression.
    --
@@ -1536,6 +1544,31 @@ package Regexp is
    --  @param Expression Compiled regular expression to inspect.
    --  @return True when the compiled graph contains only literal characters.
    function Is_Literal (Expression : Regexp) return Boolean;
+
+   --  Return a compiled value whose multiline anchors follow Mode. Other
+   --  compiled properties and matching options are preserved.
+   function With_Line_Break_Mode
+     (Expression : Regexp; Mode : Line_Break_Mode_Type) return Regexp;
+
+   --  Conservatively test whether a consuming state can match the byte.
+   --  Assertions alone do not consume it; invalid or opaque graphs return True.
+   function May_Consume_Byte
+     (Expression : Regexp; Value : Character;
+      Options : Match_Options := (others => <>)) return Boolean;
+
+   --  Prove that matching separate records preserves the expression's scope.
+   --  Supported record terminators are LF and NUL; CRLF policy also checks CR.
+   --  False is conservative:
+   --  consuming the terminator, empty matches, absolute anchors, lookaround,
+   --  backreferences, or incompatible line anchors require full input.
+   --  Allow_Empty proves only record-local scope; callers must retain empty
+   --  match progression and EOF rules when using that weaker proof.
+   function Records_Are_Independent
+     (Expression : Regexp;
+      Terminator : Character;
+      Options    : Match_Options := (others => <>);
+      Allow_Empty : Boolean := False) return Boolean
+     with Pre => Terminator in ASCII.LF | ASCII.NUL;
 
    --  Test whether Expression is a deterministic consuming chain ending in a
    --  greedy one-or-more loop and an immediate match state.
@@ -1698,7 +1731,8 @@ package Regexp is
      (Expression : Regexp;
       Output     : out String;
       Last       : out Natural;
-      Status     : out Copy_Status);
+      Status     : out Copy_Status)
+     with Always_Terminates;
 
    --  Copy the longest literal run on the expression's mandatory linear
    --  path. Alternation and other branching constructs end the analysis, so
@@ -2106,6 +2140,8 @@ package Regexp is
    --  @param Captures Output buffer receiving capture ranges.
    --  @param Count Number of capture ranges written.
    --  @param Options Matching options.
+   --  Last_Start bounds candidate start offsets without shortening Text;
+   --  matches, captures, anchors, and lookaround retain the full subject scope.
    procedure Find_From_With_Captures
      (Expression : Regexp;
       Text       : String;
@@ -2113,8 +2149,10 @@ package Regexp is
       Found      : out Match_Result;
       Captures   : out Text_Range_Array;
       Count      : out Natural;
-      Options    : Match_Options := (others => <>))
-      with Pre => Text'Last < Positive'Last;
+      Options    : Match_Options := (others => <>);
+      Last_Start : Natural := Natural'Last)
+      with Pre => Text'Last < Positive'Last,
+           Always_Terminates;
 
    --  Find every non-overlapping match of Expression in Text.
    --
@@ -2456,12 +2494,15 @@ package Regexp is
    --  @param Found Match result for the next match, or a failure status.
    --  @param Captures Output buffer receiving capture ranges.
    --  @param Count Number of capture ranges written.
+   --  Last_Start limits only the next match's starting offset, as in
+   --  Find_From_With_Captures. No_Match completes the cursor as usual.
    procedure Next_With_Captures
      (Cursor   : in out Match_Cursor;
       Text     : String;
       Found    : out Match_Result;
       Captures : out Text_Range_Array;
-      Count    : out Natural);
+      Count    : out Natural;
+      Last_Start : Natural := Natural'Last);
 
    --  Return the next match and captures as one bounded record.
    --
@@ -3170,6 +3211,7 @@ private
    type Source_Pattern_Buffer is array (Positive range 1 .. Default_Max_Pattern_Length) of Character;
 
    type Regexp is record
+      Line_Break_Mode : Line_Break_Mode_Type := Any_Line_Break;
       Valid       : Boolean := False;
       State_Count : State_Count_Type := 0;
       Start       : State_Index := No_State;

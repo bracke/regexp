@@ -6,6 +6,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Line-break modes, record independence and bounded starts for ripgrep.** `With_Line_Break_Mode` makes multiline
+  anchors treat any line break, LF only, or CRLF as one boundary (`Line_Break_Mode_Type`). `Records_Are_Independent`
+  proves that matching LF- or NUL-terminated records one by one keeps the expression's scope, so a caller can search
+  record by record, and `May_Consume_Byte` conservatively tells whether a consuming state can match a byte.
+  `Find_From_With_Captures` and `Next_With_Captures` take a `Last_Start` that bounds where the next match may start
+  without shortening the subject, so matches, captures, anchors and lookaround keep the whole text. The matching
+  entry points carry `Always_Terminates`.
+
 ### Changed
 
 - **Hot matching workspaces scale with the compiled expression.** Epsilon-closure expansion now uses the actual state

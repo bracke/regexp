@@ -11,6 +11,15 @@ package body Regexp_Tests.Api_Tests is
    procedure Test_API_Stability (T : in out AUnit.Test_Cases.Test_Case'Class) is
       pragma Unreferenced (T);
       Invalid : Regexp.Regexp;
+
+      function Independent
+        (Source : String; Options : Match_Options := (others => <>)) return Boolean
+      is
+         Compiled : constant Compile_Result := Compile (Source);
+      begin
+         Assert (Compiled.Status = Compile_Ok, "record-independence fixture must compile: " & Source);
+         return Records_Are_Independent (Compiled.Expression, ASCII.LF, Options);
+      end Independent;
    begin
       Check_Limit (Default_Max_Pattern_Length, 1_024, "default max pattern length");
       Check_Limit (Default_Max_States, 2_048, "default max states");
@@ -53,6 +62,77 @@ package body Regexp_Tests.Api_Tests is
          Assert (Supports_Syntax (Syntax_Unicode_Properties), "unicode properties syntax support");
          Assert (Syntax_Feature_Image (Syntax_Unicode_Properties) = "unicode properties",
                  "unicode properties syntax image");
+      end;
+      declare
+         Expression : constant Regexp.Regexp := Compile ("(hit" & ASCII.LF & ")").Expression;
+         Text : constant String (7 .. 14) := "hit" & ASCII.LF & "more";
+         Found : Match_Result;
+         Captures : Capture_Buffer;
+         Count : Natural;
+         Cursor : Match_Cursor;
+      begin
+         Find_From_With_Captures (Expression, Text, 1, Found, Captures, Count, Last_Start => 1);
+         Assert
+           (Found.Status = Match_Ok and then Found.First = 1 and then Found.Last = 4
+            and then Count = 1 and then Captures (1) = Text_Range'(1, 4),
+            "bounded starts preserve relative captures and matches extending beyond the bound");
+         Find_From_With_Captures
+           (Compile ("h$").Expression, Text, 1, Found, Captures, Count, Last_Start => 1);
+         Assert (Found.Status = No_Match, "bounded starts do not introduce a false absolute end");
+         Find_From_With_Captures (Expression, Text, 2, Found, Captures, Count, Last_Start => 1);
+         Assert
+           (Found.Status = No_Match and then Found.Steps_Used = 0 and then Count = 0,
+            "no matching work begins beyond the last allowed start");
+         Start (Cursor, Compile ("hit|(?s:.*x)").Expression);
+         Next_With_Captures (Cursor, "hit" & ASCII.LF & String'(1 .. 50_000 => 'z'), Found, Captures, Count);
+         Assert (Found.Status = Match_Ok, "bounded cursor fixture finds its initial match");
+         Next_With_Captures
+           (Cursor, "hit" & ASCII.LF & String'(1 .. 50_000 => 'z'), Found, Captures, Count, Last_Start => 4);
+         Assert (Found.Status = No_Match, "bounded cursors stop before scanning unrelated later candidates");
+      end;
+      Assert
+        (not May_Consume_Byte (Compile ("^hit$|hit").Expression, ASCII.NUL)
+         and then May_Consume_Byte (Compile ("x" & ASCII.NUL & "y").Expression, ASCII.NUL)
+         and then May_Consume_Byte (Compile (".").Expression, ASCII.NUL)
+         and then not May_Consume_Byte (Compile ("a*").Expression, ASCII.NUL)
+         and then May_Consume_Byte (Invalid, ASCII.NUL),
+         "byte consumption is independent of anchor scope and empty matches");
+      Assert (not Records_Are_Independent (Invalid, ASCII.LF), "invalid expression is not proved independent");
+      Assert (not Independent ("^", Multiline_Options), "empty matches retain full-input grouping");
+      Assert (Independent ("hit"), "literal records are independent");
+      Assert
+        (Records_Are_Independent (Compile ("a*").Expression, ASCII.LF, Allow_Empty => True)
+         and then not Records_Are_Independent (Compile ("a*").Expression, ASCII.LF)
+         and then not Records_Are_Independent
+           (Compile ("a*|x" & ASCII.LF & "y").Expression, ASCII.LF, Allow_Empty => True),
+         "allowing empty matches preserves the consuming-terminator proof");
+      Assert
+        (not Records_Are_Independent
+           (With_Line_Break_Mode (Compile (String'(1 => ASCII.CR)).Expression, CRLF_Line_Break), ASCII.LF),
+         "CRLF records are dependent when the pattern consumes CR");
+      Assert (not Independent ("hit" & ASCII.LF & "hit"), "newline literal spans records");
+      Assert (not Independent ("\s+"), "whitespace class spans records");
+      Assert (Independent ("[^" & ASCII.LF & "]+"), "negated newline class stays in records");
+      Assert (Independent ("\p{L}+"), "Unicode letters stay in records");
+      Assert (Independent ("."), "ordinary dot stays in records");
+      Assert (not Independent (".", Dot_All_Options), "dot-all spans records");
+      Assert (not Independent ("(?s:.)"), "scoped dot-all spans records");
+      Assert (Independent ("(?-s:.)", Dot_All_Options), "scoped options override record analysis");
+      Assert (not Independent ("^abc"), "absolute start requires full input");
+      Assert (not Independent ("abc$"), "absolute end requires full input");
+      Assert (Independent ("^abc$", Multiline_Options), "multiline line anchors stay in LF records");
+      declare
+         Compiled : constant Compile_Result := Compile ("hit$");
+         Text : constant String := "hit" & ASCII.CR & ASCII.LF;
+         Options : constant Match_Options := (Multiline_Anchors => True, others => <>);
+      begin
+         Assert (Find_First (Compiled.Expression, Text, Options).Status = Match_Ok, "default CR anchor preserved");
+         Assert
+           (Find_First (With_Line_Break_Mode (Compiled.Expression, LF_Line_Break), Text, Options).Status = No_Match,
+            "LF policy keeps CR as content");
+         Assert
+           (Find_First (With_Line_Break_Mode (Compiled.Expression, CRLF_Line_Break), Text, Options).Status = Match_Ok,
+            "CRLF policy accepts the paired boundary");
       end;
       Assert (Default_Options.Max_Steps = Default_Max_Steps, "default options constant");
       Assert (Case_Sensitive_Options.Case_Sensitive, "case-sensitive options constant");
