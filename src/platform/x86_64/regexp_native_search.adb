@@ -101,6 +101,8 @@ package body Regexp_Native_Search with SPARK_Mode => Off is
       use type System.Storage_Elements.Integer_Address;
       Position : Natural := From;
       Run : Natural := 0;
+      --  Set when the vector probe has already moved past this block.
+      Skipped : Boolean;
    begin
       if Low = '0' and then High = '9' and then Minimum <= 3 and then Use_AVX2 then
          case Minimum is
@@ -124,6 +126,7 @@ package body Regexp_Native_Search with SPARK_Mode => Off is
       Last := 0;
       Inspected := 0;
       while Position <= Text'Last loop
+         Skipped := False;
          if Low = '0'
            and then High = '9'
            and then Run = 0
@@ -144,7 +147,7 @@ package body Regexp_Native_Search with SPARK_Mode => Off is
                if Mask = 0 then
                   Position := Position + 16;
                   Inspected := Inspected + 16;
-                  goto Continue;
+                  Skipped := True;
                elsif Minimum = 3 then
                   declare
                      Candidate : constant Interfaces.Unsigned_32 :=
@@ -173,34 +176,35 @@ package body Regexp_Native_Search with SPARK_Mode => Off is
                      else
                         Position := Position + 16;
                         Inspected := Inspected + 16;
-                        goto Continue;
+                        Skipped := True;
                      end if;
                   end;
                end if;
             end;
          end if;
 
-         Inspected := Inspected + 1;
-         if Text (Position) in Low .. High then
-            if Run = 0 then
-               First := Position;
-            end if;
-            Run := Run + 1;
-            Last := Position;
-            if Prefer_First and then Run >= Minimum then
+         if not Skipped then
+            Inspected := Inspected + 1;
+            if Text (Position) in Low .. High then
+               if Run = 0 then
+                  First := Position;
+               end if;
+               Run := Run + 1;
+               Last := Position;
+               if Prefer_First and then Run >= Minimum then
+                  Found := True;
+                  return;
+               end if;
+            elsif Run >= Minimum then
                Found := True;
                return;
+            else
+               Run := 0;
+               First := 0;
+               Last := 0;
             end if;
-         elsif Run >= Minimum then
-            Found := True;
-            return;
-         else
-            Run := 0;
-            First := 0;
-            Last := 0;
+            Position := Position + 1;
          end if;
-         Position := Position + 1;
-         <<Continue>>
       end loop;
       Found := Run >= Minimum;
    end Find_ASCII_Run;

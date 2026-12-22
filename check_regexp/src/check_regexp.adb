@@ -255,6 +255,14 @@ procedure Check_Regexp is
          GPR_File  => "check_regexp.gpr",
          Quiet     => False);
       Project_Tools.Alire_Manifests.Activate_Build_Manifest (Staged_Check, Quiet => False);
+      --  Solve first: in a fresh copy, with no lock file, alr build writes the
+      --  crate's configuration without the pinned dependencies, so neither
+      --  regexp nor project_tools would be on the project path.
+      Project_Tools.Release_Checks.Run
+        ("staged check_regexp dependency solve",
+         Staged_Check,
+         Alr,
+         [1 => new String'("-n"), 2 => new String'("update")]);
       Project_Tools.Release_Checks.Run
         ("staged check_regexp build",
          Staged_Check,
@@ -394,8 +402,8 @@ procedure Check_Regexp is
         (Test_Dir           => Root & "/tests/src",
          Spec_Pattern       => "regexp_tests-*tests.ads",
          Suite_Path         => Root & "/tests/src/regexp_tests.adb",
-         Suite_Add_Prefix   => "Ret.Add_Test (new ",
-         Suite_Add_Suffix   => ".Test_Case);",
+         Suite_Add_Prefix   => "Ret.Add_Test (AUnit.Test_Cases.Test_Case_Access'(new ",
+         Suite_Add_Suffix   => ".Test_Case));",
          Registration_Token => "Register_Routine",
          Quiet              => False);
    end Require_AUnit_Inventory;

@@ -186,14 +186,18 @@ package Regexp is
       UTF_8_Mode);
       --  Decode valid UTF-8 code points. Invalid bytes are nonmatching barriers.
 
-   function Contains_Uppercase
-     (Text : String;
-      Mode : Character_Mode_Type := UTF_8_Mode)
-      return Boolean;
    --  Return whether Text contains a character with the Unicode Uppercase
    --  property. ASCII_Mode examines ASCII letters only. UTF_8_Mode uses the
    --  Unicode version bundled with this library and treats malformed bytes as
    --  individual non-uppercase input units.
+   --
+   --  @param Text Text to examine.
+   --  @param Mode How Text's bytes are read.
+   --  @return True when Text contains an uppercase character.
+   function Contains_Uppercase
+     (Text : String;
+      Mode : Character_Mode_Type := UTF_8_Mode)
+      return Boolean;
 
    --  Which bytes form line boundaries for multiline anchors. The default
    --  preserves the native LF-or-CR policy. CRLF mode treats a CR/LF pair as
@@ -947,6 +951,7 @@ package Regexp is
    --  @param Pattern Source regular-expression pattern.
    --  @param Max_Pattern_Length Maximum accepted length for Pattern.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result containing status, compiled expression, and any
    --          error offset.
    function Compile
@@ -962,6 +967,7 @@ package Regexp is
    --  @param Pattern Literal text to compile.
    --  @param Max_Pattern_Length Maximum accepted length for Pattern.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result containing status, compiled expression, and any
    --          error offset.
    function Compile_Literal
@@ -983,6 +989,7 @@ package Regexp is
    --  @param Literals One-based ranges selecting literal terms from Text.
    --  @param Max_Pattern_Length Maximum generated pattern length.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result for the generated literal alternation.
    function Compile_Literal_Set
      (Text               : String;
@@ -1002,6 +1009,7 @@ package Regexp is
    --  @param Literals One-based ranges selecting literal word terms from Text.
    --  @param Max_Pattern_Length Maximum generated pattern length.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result for the generated whole-word alternation.
    function Compile_Literal_Word_Set
      (Text               : String;
@@ -1017,6 +1025,7 @@ package Regexp is
    --  @param Pattern Source regular-expression pattern to wrap.
    --  @param Max_Pattern_Length Maximum generated pattern length.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result for the anchored expression.
    function Compile_Anchored
      (Pattern            : String;
@@ -1031,6 +1040,7 @@ package Regexp is
    --  @param Pattern Source regular-expression pattern to wrap.
    --  @param Max_Pattern_Length Maximum generated pattern length.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result for the whole-word expression.
    function Compile_Whole_Word
      (Pattern            : String;
@@ -1045,6 +1055,7 @@ package Regexp is
    --  @param Pattern Literal text to escape and wrap.
    --  @param Max_Pattern_Length Maximum generated pattern length.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result for the anchored literal expression.
    function Compile_Literal_Anchored
      (Pattern            : String;
@@ -1059,6 +1070,7 @@ package Regexp is
    --  @param Pattern Literal text to escape and wrap.
    --  @param Max_Pattern_Length Maximum generated pattern length.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result for the whole-word literal expression.
    function Compile_Literal_Whole_Word
      (Pattern            : String;
@@ -1073,6 +1085,7 @@ package Regexp is
    --  @param Pattern Source regular-expression pattern to wrap.
    --  @param Max_Pattern_Length Maximum generated pattern length.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result for the line expression.
    function Compile_Line
      (Pattern            : String;
@@ -1087,6 +1100,7 @@ package Regexp is
    --  @param Pattern Literal text to escape and wrap.
    --  @param Max_Pattern_Length Maximum generated pattern length.
    --  @param Max_States Maximum accepted number of compiled states.
+   --  @param Character_Mode How Pattern's bytes are read: ASCII_Mode bytes, or UTF_8_Mode code points.
    --  @return Compile result for the literal line expression.
    function Compile_Literal_Line
      (Pattern            : String;
@@ -1547,11 +1561,20 @@ package Regexp is
 
    --  Return a compiled value whose multiline anchors follow Mode. Other
    --  compiled properties and matching options are preserved.
+   --
+   --  @param Expression Compiled regular expression to adapt.
+   --  @param Mode Which bytes form line boundaries.
+   --  @return Expression with its line-break mode set to Mode.
    function With_Line_Break_Mode
      (Expression : Regexp; Mode : Line_Break_Mode_Type) return Regexp;
 
    --  Conservatively test whether a consuming state can match the byte.
    --  Assertions alone do not consume it; invalid or opaque graphs return True.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @param Value Byte to test.
+   --  @param Options Matching options.
+   --  @return False only when no consuming state can match Value.
    function May_Consume_Byte
      (Expression : Regexp; Value : Character;
       Options : Match_Options := (others => <>)) return Boolean;
@@ -1563,6 +1586,12 @@ package Regexp is
    --  backreferences, or incompatible line anchors require full input.
    --  Allow_Empty proves only record-local scope; callers must retain empty
    --  match progression and EOF rules when using that weaker proof.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @param Terminator Record terminator, LF or NUL.
+   --  @param Options Matching options.
+   --  @param Allow_Empty Whether to accept expressions that can match empty.
+   --  @return True when records can be matched one by one.
    function Records_Are_Independent
      (Expression : Regexp;
       Terminator : Character;
@@ -1575,18 +1604,32 @@ package Regexp is
    --
    --  This shape can be confirmed from a bounded byte window without a
    --  general NFA search and is useful to streaming prefilters.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @return True when Expression has that shape.
    function Is_Deterministic_Terminal_Plus (Expression : Regexp) return Boolean;
 
    --  Test whether Expression is one repeated consuming predicate with a
    --  positive fixed minimum and an unbounded terminal tail.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @return True when Expression has that shape.
    function Is_Deterministic_Terminal_Run (Expression : Regexp) return Boolean;
 
    --  Return a conservative byte overlap sufficient to preserve a terminal
    --  run match across adjacent input chunks, or zero for another shape.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @return The overlap in bytes, or zero.
    function Deterministic_Terminal_Run_Overlap (Expression : Regexp) return Natural;
 
    --  Test whether the consuming predicate of a deterministic terminal run
    --  cannot consume Value under Options. False is conservative.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @param Value Byte to test.
+   --  @param Options Matching options.
+   --  @return True when the run's predicate cannot consume Value.
    function Deterministic_Terminal_Run_Excludes
      (Expression : Regexp;
       Value      : Character;
@@ -1596,6 +1639,13 @@ package Regexp is
    --  case-sensitive, non-negated ASCII range. Available is False for every
    --  other expression shape. This permits callers to add vectorised raw
    --  input probes without duplicating regexp parsing or classification.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @param Options Matching options.
+   --  @param Minimum The run's fixed minimum length.
+   --  @param Low Lowest byte of the range.
+   --  @param High Highest byte of the range.
+   --  @param Available Whether Expression has that shape.
    procedure Deterministic_ASCII_Terminal_Range
      (Expression : Regexp;
       Options    : Match_Options;
@@ -1606,6 +1656,9 @@ package Regexp is
 
    --  Test whether Expression is a start anchor, one deterministic
    --  zero-or-more consuming predicate, and a deterministic consuming suffix.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @return True when Expression has that shape.
    function Is_Deterministic_Anchored_Star (Expression : Regexp) return Boolean;
 
    --  Test whether Expression uses start or end anchors.
@@ -1738,6 +1791,12 @@ package Regexp is
    --  path. Alternation and other branching constructs end the analysis, so
    --  the result is conservative: every match must contain the returned
    --  bytes, while an empty result makes no claim.
+   --
+   --  @param Expression Compiled regular expression to inspect.
+   --  @param Output Caller-supplied literal buffer.
+   --  @param Last Number of characters written to Output.
+   --  @param Status Copy_Ok, Copy_No_Match for invalid expressions, or
+   --         Copy_Output_Too_Small.
    procedure Required_Literal
      (Expression : Regexp;
       Output     : out String;
@@ -2140,8 +2199,9 @@ package Regexp is
    --  @param Captures Output buffer receiving capture ranges.
    --  @param Count Number of capture ranges written.
    --  @param Options Matching options.
-   --  Last_Start bounds candidate start offsets without shortening Text;
-   --  matches, captures, anchors, and lookaround retain the full subject scope.
+   --  @param Last_Start Last offset a match may start at. It bounds candidate
+   --  starts without shortening Text: matches, captures, anchors, and
+   --  lookaround retain the full subject scope.
    procedure Find_From_With_Captures
      (Expression : Regexp;
       Text       : String;
@@ -2494,7 +2554,7 @@ package Regexp is
    --  @param Found Match result for the next match, or a failure status.
    --  @param Captures Output buffer receiving capture ranges.
    --  @param Count Number of capture ranges written.
-   --  Last_Start limits only the next match's starting offset, as in
+   --  @param Last_Start Last offset the next match may start at, as in
    --  Find_From_With_Captures. No_Match completes the cursor as usual.
    procedure Next_With_Captures
      (Cursor   : in out Match_Cursor;
