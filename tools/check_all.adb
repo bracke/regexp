@@ -34,6 +34,8 @@ procedure Check_All is
           (Label   => "GNAT 15 version check",
            Dir     => Root,
            Program => Alr,
+           --  Qualified, because project_tools grew a second Run_Status that
+           --  takes a managed vector and an aggregate fits either.
            Args    =>
              GNAT.OS_Lib.Argument_List'
                [1 => new String'("exec"),
@@ -94,12 +96,18 @@ begin
    Run ("check_regexp build", Root & "/check_regexp", Alr, [1 => new String'("build")]);
    Run ("check_regexp", Root & "/check_regexp", "./bin/check_regexp", []);
 
+   --  Limit parallel work and prover memory on shared machines. GNATprove
+   --  needs an existing absolute directory for its file cache.
+   Ada.Directories.Create_Path (Root & "/obj/gnatprove-cache");
    Run
      ("SPARK proof",
       Root,
       Alr,
       [new String'("exec"), new String'("--"), new String'("gnatprove"),
-       new String'("-P"), new String'("regexp.gpr"), new String'("--level=4")]);
+       new String'("-P"), new String'("regexp.gpr"), new String'("--level=4"),
+       new String'("-j2"), new String'("--memlimit=1024"),
+       new String'("--prover=z3,cvc5,altergo"),
+       new String'("--memcached-server=file:" & Root & "/obj/gnatprove-cache")]);
 
    Project_Tools.Tree_Checks.Require_No_Nonempty_Stderr (Root & "/obj");
    Project_Tools.Tree_Checks.Require_No_Nonempty_Stderr (Root & "/tests/obj");

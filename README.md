@@ -71,7 +71,8 @@ Build the library:
 alr exec -- gprbuild -P regexp.gpr
 ```
 
-Run the mandatory SPARK proof check when validating a release:
+Run the mandatory level 4 SPARK proof for a release. See [SPARK.md](docs/SPARK.md)
+for the parallel, cached command used by `tools/bin/check_all`.
 
 ```sh
 alr exec -- gnatprove -P regexp.gpr --level=4
@@ -602,7 +603,8 @@ Build the library:
 alr exec -- gprbuild -P regexp.gpr
 ```
 
-Run the mandatory SPARK proof check when validating a release:
+Run the mandatory level 4 SPARK proof for a release. See [SPARK.md](docs/SPARK.md)
+for the parallel, cached command used by `tools/bin/check_all`.
 
 ```sh
 alr exec -- gnatprove -P regexp.gpr --level=4

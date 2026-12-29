@@ -458,7 +458,7 @@ tools/bin/check_all
 `tools/bin/check_all` requires Alire GNAT 15 and does not accept plain system
 `gprbuild` or `gnatprove`. It builds the
 library, examples, AUnit tests, tools, and `check_regexp`; runs `alr test`; runs
-`alr exec -- gnatprove -P regexp.gpr --level=4`; rejects nonempty captured stderr artifacts;
+the [parallel, cached level 4 proof](SPARK.md); rejects nonempty captured stderr artifacts;
 and requires the regexp Git worktree to be clean at the end.
 
 `check_regexp` is repository tooling, not a consumer dependency. It validates

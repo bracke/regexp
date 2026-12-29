@@ -8,12 +8,29 @@ callers can avoid unbounded work.
 The release proof command is:
 
 ```sh
-alr exec -- gnatprove -P regexp.gpr --level=4
+mkdir -p obj/gnatprove-cache
+alr exec -- gnatprove -P regexp.gpr --level=4 -j2 --memlimit=1024 \
+  --prover=z3,cvc5,altergo \
+  --memcached-server=file:"$PWD/obj/gnatprove-cache"
 ```
 
 This command is mandatory for release validation. The aggregate release checker
 `tools/bin/check_all` must fail when Alire GNAT 15 cannot run GNATprove rather
 than silently skipping proof or using a system GNATprove.
+
+Run the commands from the repository root. The release checker creates the
+cache directory automatically, uses two workers and tries Z3 first.
+The 1024 MB limit applies to each prover. GNATprove and its other processes
+use additional memory. Use `-j1` for the manual command when RAM is tight.
+The file cache lets later runs reuse proof results without a separate server.
+For a run without this cache, omit the `--memcached-server` option.
+
+On Linux, if GNATprove reports a stack overflow at the `Range_Data` table in
+`regexp_unicode_properties.adb`, retry with a larger stack in a subshell.
+
+```sh
+(ulimit -s 131072 && tools/bin/check_all)
+```
 
 Current SPARK-enabled units:
 
